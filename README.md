@@ -1,6 +1,6 @@
 # Aby — A 股可视化博弈沙盘
 
-A local, self-use research sandbox that replays an A-share trading day (510300 / 沪深300 ETF) with ~30 heterogeneous agents — retail, hot money, quant, institutional, northbound arbitrage — and visualizes their game in a web panel. It can also run as a [DSH](https://github.com/deepseek-ai) plugin embedded in the right sidebar.
+A local, self-use research sandbox that replays an A-share trading day (510300 / 沪深300 ETF) with ~30 heterogeneous agents — retail, hot money, quant, institutional, northbound arbitrage — and visualizes their game in a web panel. It can also run as a DSH (DeepSeek Harness) plugin embedded in the right sidebar.
 
 **English abstract.** Aby is a deterministic, loopback-only multi-agent simulation of one A-share trading day at 5-minute resolution. Agents follow rule-based psychology kernels (disposition effect, sentiment temperature, order-flow impact); a few key roles may optionally call an LLM through the host. The panel shows intraday price, per-stratum money flow, sentiment contagion, decision streams, next-day and 5-day probabilistic forecasts, and a comparison against the real historical outcome. News injection and sentiment-temperature knobs create counterfactual branches. **Everything is simulated or fixture data; nothing here is investment advice, and no broker orders are ever placed.**
 
