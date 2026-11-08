@@ -1,0 +1,46 @@
+# Aby sandbox profile layer for dsh 0.2.2-rc.1 (web profile).
+#
+# Place this file at $DSH_HOME/profiles/<name>/cordis.patch.yml and replace the
+# {{ABY_ROOT}} token with the absolute path of this repository. The profile's
+# package.json (examples/profile/package.json) installs the host plugin with
+# `dsh plugin --profile <name> add -w link:<ABY_ROOT>/packages/host`, which
+# records the dependency and links the built bundle in packages/host/lib.
+#
+# Layer order is: bundle layers (dsh-base, dsh-web-app), then this user layer,
+# then $DSH_HOME/cordis.patch.yml, then any --patch overlays.
+
+# Host plugin: registers the sandbox_* tools, the /sandbox command, the
+# /sandbox/config web route, and the loopback panel server. The browser half is
+# discovered from the package's `dsh.client` field + exports["./client"] and
+# served by dsh-client-modules as /plugins/<case>/client.js.
+- insert:
+    - id: aby-sandbox
+      name: '@aby/dsh-ashare-sandbox'
+      config:
+        snapshotRoot: '{{ABY_ROOT}}/data/snapshots'
+        defaultDate: '2026-01-06'
+        agentCount: 30
+        tickMinutes: 5
+        seed: 42
+        dataRefresh: true
+        pythonModuleRoot: '{{ABY_ROOT}}/python'
+        pythonPath: '{{ABY_ROOT}}/python/.venv/bin/python'
+        pcfHistoryPath: '{{ABY_ROOT}}/data/pcf-history'
+        # Defaults come from process.cwd(), which for a dsh launch is wherever
+        # the terminal happened to be. Pin them, or a single /sandbox run drops
+        # ~14 MB of run artifacts (and the scheduler/LLM caches) in that directory.
+        runStorePath: '{{ABY_ROOT}}/.aby-runs'
+        schedulerPath: '{{ABY_ROOT}}/.aby-cache/scheduler.json'
+        llmCachePath: '{{ABY_ROOT}}/.aby-cache/llm-cache.jsonl'
+        panel:
+          staticDir: '{{ABY_ROOT}}/packages/web/dist'
+
+# `ui-sidebar-right` and `ui-sidebar-browser` are real row ids shipped by the
+# dsh-web-app bundle, so the host plugin's client half (inject: commandUi,
+# sidebarRight) resolves them without extra rows. The browser tab type,
+# however, ships disabled outside the Desktop profile:
+#   disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+# Web profiles must opt back in, otherwise ctx.sidebarRight.openTab('browser')
+# has no tab type to open and the panel URL never renders in the sidebar.
+- id: ui-sidebar-browser
+  disabled: false

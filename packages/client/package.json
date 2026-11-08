@@ -1,0 +1,9 @@
+{
+  "name": "@aby/client-source",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node -e \"require('fs').copyFileSync('src/client.js','../host/lib/client.js')\""
+  }
+}

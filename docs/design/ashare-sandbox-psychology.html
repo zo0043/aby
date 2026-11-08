@@ -1,0 +1,224 @@
+<style>
+  .psy {
+    --bg: #0a0e13;
+    --panel: #111721;
+    --panel2: #151d29;
+    --line: #232d3a;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --up: #ff5c5c;
+    --down: #2ecc71;
+    --accent: #5b9dff;
+    --retail: #ffb454;
+    --hot: #ff6b6b;
+    --quant: #b48cff;
+    --inst: #5b9dff;
+    --north: #4dd0e1;
+    background: radial-gradient(circle at 18% 0%, #132135 0%, var(--bg) 46%);
+    color: var(--text);
+    padding: 18px;
+    border-radius: 18px;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    min-height: 100%;
+  }
+  .psy * { box-sizing: border-box; }
+  .topbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .logo { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: linear-gradient(135deg, #1d4ed8, #5b9dff); color: white; font-weight: 700; font-size: 14px; }
+  .title { font-size: 14px; font-weight: 650; }
+  .sub { font-size: 9.5px; color: var(--muted); margin-top: 2px; }
+  .legend { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; font-size: 8px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 3px; }
+  .legend i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .section-title { font-size: 9px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; margin: 12px 0 6px; display: flex; align-items: center; gap: 6px; }
+  .section-title::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+  .flow { display: flex; align-items: stretch; gap: 5px; }
+  .box { flex: 1; min-width: 0; background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 8px; }
+  .box.data { border-color: rgba(91,157,255,.28); }
+  .box.psych { border-color: rgba(180,140,255,.28); }
+  .box.market { border-color: rgba(255,92,92,.25); }
+  .box-title { font-size: 9.5px; font-weight: 600; display: flex; align-items: center; gap: 4px; }
+  .box-title .num { font-size: 7.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 3px; }
+  .box-body { font-size: 8px; line-height: 1.5; color: var(--muted); margin-top: 4px; }
+  .box-body b { color: var(--text); font-weight: 550; }
+  .arrow { display: grid; place-items: center; color: #405066; font-size: 13px; flex: 0 0 10px; }
+  .loop { display: flex; align-items: stretch; gap: 4px; }
+  .loop .box { padding: 7px; }
+  .loop .box-title { font-size: 9px; }
+  .loop .box-body { font-size: 7.5px; }
+  .feedback { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 8px; color: var(--muted); background: rgba(255,180,84,.05); border: 1px dashed rgba(255,180,84,.3); border-radius: 7px; padding: 5px 7px; }
+  .feedback b { color: #ffcf8a; }
+  .grid3 { display: grid; grid-template-columns: 1.05fr 1.15fr 1fr; gap: 8px; margin-top: 8px; }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 8px; min-width: 0; }
+  .card-title { font-size: 9px; font-weight: 600; margin-bottom: 5px; display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+  .chip { font-size: 7.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 1px 5px; }
+  .trait { display: grid; grid-template-columns: 52px 1fr 28px; gap: 4px; align-items: center; font-size: 7.5px; color: var(--muted); margin: 3px 0; }
+  .bar { height: 5px; background: #0c1219; border-radius: 3px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 3px; }
+  .val { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 7.5px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 3px 2px; border-bottom: 1px solid var(--line); }
+  td { padding: 3px 2px; border-bottom: 1px solid rgba(255,255,255,.04); color: var(--text); }
+  td.muted { color: var(--muted); }
+  .eq { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 7.5px; line-height: 1.6; color: #c7d2df; background: #0c1219; border: 1px solid var(--line); border-radius: 6px; padding: 6px; margin-top: 5px; overflow-x: auto; }
+  .eq b { color: #ffcf8a; font-weight: 550; }
+  .map { display: flex; justify-content: space-between; gap: 6px; font-size: 7.5px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+  .map:last-child { border-bottom: 0; }
+  .map span:first-child { color: var(--muted); }
+  .map span:last-child { color: #9cc2ff; text-align: right; }
+  .notes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-top: 10px; }
+  .note { font-size: 8px; color: var(--muted); background: rgba(255,255,255,.02); border: 1px dashed var(--line); border-radius: 7px; padding: 6px; line-height: 1.45; }
+  .note b { color: var(--text); font-weight: 600; }
+  @media (max-width: 1000px) {
+    .flow, .loop { flex-wrap: wrap; }
+    .arrow { display: none; }
+    .box { flex: 1 1 45%; }
+    .grid3 { grid-template-columns: 1fr; }
+    .notes { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 620px) {
+    .box { flex: 1 1 100%; }
+    .notes { grid-template-columns: 1fr; }
+  }
+</style>
+
+<div class="psy">
+  <div class="topbar">
+    <div class="logo">沙</div>
+    <div>
+      <div class="title">数据流 × Agent 心理回路</div>
+      <div class="sub">数据如何变成信息包，信息如何变成情绪、信念与订单，订单又如何改变价格</div>
+    </div>
+    <div class="legend">
+      <span><i style="background:#5b9dff"></i>数据</span>
+      <span><i style="background:#b48cff"></i>心理</span>
+      <span><i style="background:#ff5c5c"></i>市场</span>
+      <span><i style="background:#ffb454"></i>社交</span>
+    </div>
+  </div>
+
+  <div class="section-title">一、数据管道：先保证「当时能看到」，再谈情绪</div>
+  <div class="flow">
+    <div class="box data">
+      <div class="box-title"><span class="num">L0</span> 数据源</div>
+      <div class="box-body"><b>BaoStock 5min</b>、东财 1min（最新日）、上交所 PCF、AkShare 新闻、东财股吧、融资/北向/龙虎榜、基金季报。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box data">
+      <div class="box-title"><span class="num">L1</span> 摄入与清洗</div>
+      <div class="box-body">校验、去重、时区统一、字段标准化；每条记录写 <b>published_at</b> 与 <b>available_at</b>；失败重试与限速。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box data">
+      <div class="box-title"><span class="num">L2</span> 不可变快照</div>
+      <div class="box-body">按交易日落盘 SQLite/Parquet；manifest 记录来源、覆盖、校验和、缺失字段、<b>真实/代理</b>标记。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box data">
+      <div class="box-title"><span class="num">L3</span> 特征层</div>
+      <div class="box-body">市场（收益/波动/量比/涨跌停/溢价/基差）、情绪（新闻语气/新鲜度/股吧热度）、资金（北向/融资/龙虎榜）。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box data">
+      <div class="box-title"><span class="num">L4</span> 信息包</div>
+      <div class="box-body">公共信息 + 分类信息 + 个人持仓，按 <b>as-of</b> 过滤；每个 Agent 只拿到自己能看到的部分。</div>
+    </div>
+  </div>
+
+  <div class="section-title">二、Agent 心理回路：感知 → 情绪 → 信念 → 决策 → 行动 → 市场 → 反馈</div>
+  <div class="loop">
+    <div class="box psych">
+      <div class="box-title"><span class="num">1</span> 感知</div>
+      <div class="box-body">注意力、信任、确认偏差过滤信息包；同一消息在不同 Agent 眼里权重不同。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box psych">
+      <div class="box-title"><span class="num">2</span> 情绪</div>
+      <div class="box-body"><b>恐惧 / 贪婪 / 信心 / 压力 / 后悔</b>；受收益、波动、新闻、邻居行为驱动，按 tick 衰减。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box psych">
+      <div class="box-title"><span class="num">3</span> 信念</div>
+      <div class="box-body">预期收益 μ、不确定性 σ、新闻语气、群体情绪、机构立场、锚定价格。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box psych">
+      <div class="box-title"><span class="num">4</span> 决策</div>
+      <div class="box-body">效用 + 行为偏差 + 风控约束；规则 Agent 每 tick，LLM Agent 在盘前/开盘/午盘/尾盘。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box market">
+      <div class="box-title"><span class="num">5</span> 行动</div>
+      <div class="box-body">订单：方向、数量、价格约束；T+1、涨跌停、整手、费用、流动性约束。</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="box market">
+      <div class="box-title"><span class="num">6</span> 市场</div>
+      <div class="box-body">净订单流冲击、ETF 申赎、权重股联动；产生新价格、成交量、资金流。</div>
+    </div>
+  </div>
+  <div class="feedback"><b>反馈闭环</b>：价格 / 成交 / 资金流 / PnL 回到下一 tick 的感知；社交层把邻居的情绪与动作扩散给其他 Agent。<b>情绪不是装饰，而是价格拐点的解释变量。</b></div>
+
+  <div class="section-title">三、三层状态、分类参数与数据映射</div>
+  <div class="grid3">
+    <div class="card">
+      <div class="card-title"><span>状态变量</span><span class="chip">每个 Agent</span></div>
+      <div style="font-size:7.5px;color:var(--muted);margin-bottom:4px">特质（稳定）</div>
+      <div class="trait"><span>风险偏好</span><span class="bar"><i style="width:72%;background:var(--hot)"></i></span><span class="val">0.72</span></div>
+      <div class="trait"><span>损失厌恶</span><span class="bar"><i style="width:64%;background:var(--retail)"></i></span><span class="val">1.9</span></div>
+      <div class="trait"><span>过度自信</span><span class="bar"><i style="width:58%;background:var(--quant)"></i></span><span class="val">0.58</span></div>
+      <div class="trait"><span>羊群倾向</span><span class="bar"><i style="width:66%;background:var(--inst)"></i></span><span class="val">0.66</span></div>
+      <div style="font-size:7.5px;color:var(--muted);margin:6px 0 4px">状态（每 tick）</div>
+      <div class="trait"><span>恐惧</span><span class="bar"><i style="width:34%;background:var(--down)"></i></span><span class="val">0.34</span></div>
+      <div class="trait"><span>贪婪</span><span class="bar"><i style="width:48%;background:var(--up)"></i></span><span class="val">0.48</span></div>
+      <div class="trait"><span>信心</span><span class="bar"><i style="width:55%;background:var(--accent)"></i></span><span class="val">0.55</span></div>
+      <div class="trait"><span>压力</span><span class="bar"><i style="width:22%;background:var(--north)"></i></span><span class="val">0.22</span></div>
+      <div style="font-size:7.5px;color:var(--muted);margin:6px 0 4px">信念（慢变量）</div>
+      <div class="trait"><span>预期收益 μ</span><span class="bar"><i style="width:56%;background:var(--accent)"></i></span><span class="val">+0.4%</span></div>
+      <div class="trait"><span>不确定性 σ</span><span class="bar"><i style="width:41%;background:var(--muted)"></i></span><span class="val">1.2%</span></div>
+      <div class="trait"><span>锚定价格</span><span class="bar"><i style="width:60%;background:var(--retail)"></i></span><span class="val">4.18</span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>分类参数矩阵</span><span class="chip">原型 30 个</span></div>
+      <table>
+        <thead><tr><th>类型</th><th>风险</th><th>损失厌恶</th><th>羊群</th><th>周期</th><th>关键偏差</th></tr></thead>
+        <tbody>
+          <tr><td>散户·打板</td><td>高</td><td>高</td><td>高</td><td>分钟</td><td class="muted">FOMO / 过度自信</td></tr>
+          <tr><td>散户·价投</td><td>低</td><td>中</td><td>低</td><td>月</td><td class="muted">锚定 / 损失厌恶</td></tr>
+          <tr><td>散户·杠杆</td><td>极高</td><td>高</td><td>高</td><td>日</td><td class="muted">恐慌 / 过度自信</td></tr>
+          <tr><td>散户·被套躺平</td><td>低</td><td>极高</td><td>中</td><td>日</td><td class="muted">处置 / 后悔</td></tr>
+          <tr><td>游资</td><td>高</td><td>中</td><td>中</td><td>小时-日</td><td class="muted">动量 / 打板 / 止损</td></tr>
+          <tr><td>量化</td><td>中</td><td>低</td><td>低</td><td>分钟-日</td><td class="muted">反转 / 风控阈值</td></tr>
+          <tr><td>公募</td><td>低</td><td>低</td><td>低</td><td>季</td><td class="muted">排名 / 风格约束</td></tr>
+          <tr><td>险资</td><td>极低</td><td>低</td><td>低</td><td>年</td><td class="muted">估值 / 政策</td></tr>
+          <tr><td>北向/套利</td><td>中</td><td>低</td><td>低</td><td>分钟-日</td><td class="muted">溢价 / 基差 / 汇率</td></tr>
+        </tbody>
+      </table>
+      <div class="eq"><b>U</b> = μ − λ·σ − cost + h·κ</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>数据 → 心理映射</span><span class="chip">每 tick</span></div>
+      <div class="map"><span>新闻语气 / 新鲜度</span><span>恐惧 / 贪婪 / μ</span></div>
+      <div class="map"><span>价格收益 / 波动</span><span>恐惧 / 信心 / 压力</span></div>
+      <div class="map"><span>成交量 / 换手</span><span>注意力 / 羊群</span></div>
+      <div class="map"><span>股吧热度 / 情感</span><span>群体情绪 / 羊群</span></div>
+      <div class="map"><span>北向 / 融资 / 龙虎榜</span><span>机构立场 / 信心</span></div>
+      <div class="map"><span>持仓 PnL</span><span>信心 / 后悔 / 风险偏好</span></div>
+      <div class="map"><span>邻居动作 / 大 V</span><span>羊群 / 传染</span></div>
+      <div class="eq">
+        F←ρF·F + αF·max(0,−r) + βF·neg + γF·peer_sell + δF·temp<br>
+        G←ρG·G + αG·max(0,r) + βG·pos + γG·peer_buy + δG·temp<br>
+        μ←μ + λ·(signal − μ)<br>
+        anchor←anchor + κ·(P − anchor)
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div class="note"><b>as-of 是硬约束</b>：每个特征都带 available_at；新闻/股吧/5 分钟 bar 只能在下一条记录可见后进入信息包。</div>
+    <div class="note"><b>信息不对称</b>：散户看新闻+股吧+量价，机构看资金+估值+政策，北向看溢价/基差/汇率；同一事件权重不同。</div>
+    <div class="note"><b>情绪要可视化</b>：Agent 卡片显示恐惧/贪婪/信心；聚合层显示情绪温度、羊群指数、分歧度。</div>
+    <div class="note"><b>校准靠过程</b>：换手、波动、涨停家数、资金流相关性、处置效应；不靠单日方向命中。</div>
+  </div>
+</div>

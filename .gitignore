@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Python
+python/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Runtime artifacts
+.aby-runs/
+.aby-cache/
+.scratch/
+
+# Generated data — regenerate locally (see data/README.md)
+data/snapshots/
+data/reports/
+data/pcf-history/
+
+# Build artifacts
+packages/*/lib/
+packages/web/dist/
+coverage/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+# Logs / temp
+*.log
+*.tmp

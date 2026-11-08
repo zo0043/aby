@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aby-data"
+version = "0.1.0"
+description = "Local A-share data sidecar for the aby sandbox (510300 prototype)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+baostock = ["baostock>=0.8.9"]
+akshare = ["akshare>=1.14"]
+network = ["requests>=2.31"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+aby-data = "aby_data.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aby_data*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+markers = [
+  "network: tests that would touch live sources (never enabled in CI)",
+]

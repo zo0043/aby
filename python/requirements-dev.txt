@@ -1,0 +1,3 @@
+# Test-only dependency. Runtime code uses the standard library; network adapters
+# import baostock/akshare/requests lazily and only when a refresh is requested.
+pytest>=8.0

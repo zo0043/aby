@@ -1,0 +1,262 @@
+<style>
+  .flowviz {
+    --bg: #0a0e13;
+    --panel: #111721;
+    --panel2: #151d29;
+    --line: #232d3a;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --up: #ff5c5c;
+    --down: #2ecc71;
+    --accent: #5b9dff;
+    --retail: #ffb454;
+    --hot: #ff6b6b;
+    --quant: #b48cff;
+    --inst: #5b9dff;
+    --north: #4dd0e1;
+    background: radial-gradient(circle at 18% 0%, #132135 0%, var(--bg) 46%);
+    color: var(--text);
+    padding: 18px;
+    border-radius: 18px;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    min-height: 100%;
+  }
+  .flowviz * { box-sizing: border-box; }
+  .flowviz button { font-family: inherit; }
+  .topbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .logo { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: linear-gradient(135deg, #1d4ed8, #5b9dff); color: white; font-weight: 700; font-size: 14px; }
+  .title { font-size: 14px; font-weight: 650; }
+  .sub { font-size: 9.5px; color: var(--muted); margin-top: 2px; }
+  .stepper { margin-left: auto; display: flex; gap: 4px; align-items: center; font-size: 9px; color: var(--muted); flex-wrap: wrap; }
+  .step { padding: 4px 7px; border: 1px solid var(--line); border-radius: 999px; background: #0e141c; }
+  .step.on { color: #9cc2ff; border-color: rgba(91,157,255,.45); background: rgba(91,157,255,.08); }
+  .arrow { color: #405066; font-size: 10px; }
+  .frames { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; margin-top: 14px; }
+  .frame { background: linear-gradient(180deg, rgba(255,255,255,.025), transparent 40%), var(--panel); border: 1px solid var(--line); border-radius: 13px; padding: 9px; min-width: 0; }
+  .frame-head { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; }
+  .frame-title { font-size: 10px; font-weight: 600; }
+  .frame-no { font-size: 8px; color: var(--muted); }
+  .screen { background: #0b1017; border: 1px solid var(--line); border-radius: 9px; padding: 8px; margin-top: 6px; min-height: 360px; display: flex; flex-direction: column; gap: 7px; }
+  .s-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 5px; }
+  .eyebrow { font-size: 7.5px; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+  .h1 { font-size: 12px; font-weight: 650; margin-top: 2px; }
+  .h2 { font-size: 10px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .tiny { font-size: 7.5px; line-height: 1.45; color: var(--muted); }
+  .chip { display: inline-flex; align-items: center; gap: 3px; font-size: 7.5px; padding: 2px 5px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .chip.ok { color: #a8f0c4; border-color: rgba(46,204,113,.35); background: rgba(46,204,113,.07); }
+  .chip.warn { color: #ffcf8a; border-color: rgba(255,180,84,.4); background: rgba(255,180,84,.07); }
+  .chip.branch { color: #ffcf8a; border-color: rgba(255,180,84,.45); background: rgba(255,180,84,.07); }
+  .btn { border: 1px solid var(--line); background: #0e141c; color: var(--text); font-size: 8.5px; padding: 5px 7px; border-radius: 7px; cursor: pointer; }
+  .btn.primary { border: 0; background: linear-gradient(135deg, #2f7cf6, #5b9dff); color: white; font-weight: 600; }
+  .btn.ghost { background: transparent; }
+  .btn.amber { border-color: rgba(255,180,84,.45); color: #ffcf8a; background: rgba(255,180,84,.07); }
+  .row { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+  .readiness { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .ready-item { display: flex; align-items: center; justify-content: space-between; font-size: 7.5px; color: var(--muted); background: #0e141c; border: 1px solid var(--line); border-radius: 5px; padding: 3px 4px; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; display: inline-block; }
+  .dot.g { background: var(--down); }
+  .dot.y { background: var(--retail); }
+  .dot.r { background: var(--up); }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px; }
+  .news { font-size: 8px; line-height: 1.4; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+  .news:last-child { border-bottom: 0; }
+  .impact { font-size: 7px; padding: 1px 3px; border-radius: 3px; }
+  .impact.bull { color: #ffb4b4; background: rgba(255,92,92,.12); }
+  .impact.bear { color: #a8f0c4; background: rgba(46,204,113,.12); }
+  .chart { width: 100%; height: 68px; display: block; }
+  .chart.wide { height: 58px; }
+  .stages { display: flex; gap: 3px; align-items: center; font-size: 7px; color: var(--muted); flex-wrap: wrap; }
+  .stage { padding: 2px 4px; border-radius: 4px; background: #0e141c; border: 1px solid var(--line); }
+  .stage.done { color: #a8f0c4; border-color: rgba(46,204,113,.3); }
+  .stage.now { color: #9cc2ff; border-color: rgba(91,157,255,.45); background: rgba(91,157,255,.08); }
+  .decision { display: flex; gap: 4px; font-size: 7.5px; line-height: 1.35; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+  .decision:last-child { border-bottom: 0; }
+  .decision time { color: var(--muted); flex: 0 0 26px; font-size: 7px; }
+  .decision b { color: #9cc2ff; font-weight: 550; }
+  .toast { background: #1a2330; border: 1px solid rgba(255,180,84,.45); color: #ffcf8a; font-size: 7.5px; padding: 4px 6px; border-radius: 6px; text-align: center; }
+  .input { background: #0a0f16; border: 1px solid var(--line); border-radius: 5px; color: var(--text); font: inherit; font-size: 7.5px; padding: 4px 5px; width: 100%; }
+  .kv { display: flex; justify-content: space-between; font-size: 7.5px; color: var(--muted); }
+  .kv b { color: var(--text); font-weight: 550; }
+  .bar { height: 5px; border-radius: 3px; background: #0c1219; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 3px; }
+  .footer-btn { margin-top: auto; display: flex; gap: 4px; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .split-card { background: #0e141c; border: 1px solid var(--line); border-radius: 6px; padding: 5px; }
+  .split-card .label { font-size: 7px; color: var(--muted); }
+  .split-card .val { font-size: 11px; font-weight: 650; margin-top: 1px; font-variant-numeric: tabular-nums; }
+  .legend { display: flex; gap: 6px; font-size: 7px; color: var(--muted); flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 2px; }
+  .notes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin-top: 10px; }
+  .note { font-size: 8px; color: var(--muted); background: rgba(255,255,255,.02); border: 1px dashed var(--line); border-radius: 7px; padding: 6px; line-height: 1.45; }
+  .note b { color: var(--text); font-weight: 600; }
+  @media (max-width: 1000px) {
+    .frames { grid-template-columns: 1fr 1fr; }
+    .notes { grid-template-columns: 1fr 1fr; }
+    .stepper { display: none; }
+  }
+  @media (max-width: 620px) {
+    .frames, .notes { grid-template-columns: 1fr; }
+  }
+</style>
+
+<div class="flowviz">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">沙</div>
+      <div>
+        <div class="title">A 股博弈沙盘 · 流程故事板</div>
+        <div class="sub">首屏 → 运行 → 注入 → 收盘 → 对比 · 模拟数据</div>
+      </div>
+    </div>
+    <div class="stepper">
+      <span class="step on">1 首屏</span><span class="arrow">→</span>
+      <span class="step">2 运行</span><span class="arrow">→</span>
+      <span class="step">3 注入</span><span class="arrow">→</span>
+      <span class="step">4 收盘</span><span class="arrow">→</span>
+      <span class="step">5 对比</span>
+    </div>
+  </div>
+
+  <div class="frames">
+    <!-- 1 -->
+    <div class="frame">
+      <div class="frame-head"><span class="frame-title">首屏 / 今日卡片</span><span class="frame-no">01</span></div>
+      <div class="screen">
+        <div class="s-head">
+          <div><div class="eyebrow">2026-11-06 · 收盘后</div><div class="h1">今天还没跑</div></div>
+          <span class="chip">复盘</span>
+        </div>
+        <div class="row"><button class="btn primary" style="flex:1">▶ 运行复盘</button><button class="btn" style="flex:1">推演下一交易日</button></div>
+        <div class="readiness">
+          <div class="ready-item"><span>5 分钟行情</span><span class="dot g"></span></div>
+          <div class="ready-item"><span>PCF 权重</span><span class="dot g"></span></div>
+          <div class="ready-item"><span>新闻</span><span class="dot g"></span></div>
+          <div class="ready-item"><span>股吧情绪</span><span class="dot y"></span></div>
+          <div class="ready-item"><span>机构季报</span><span class="dot y"></span></div>
+          <div class="ready-item"><span>代理持仓</span><span class="dot y"></span></div>
+        </div>
+        <div class="card">
+          <div class="h2" style="margin-bottom:3px">今日看点</div>
+          <div class="news">头部券商上调沪深300目标点位 <span class="impact bull">利多</span></div>
+          <div class="news">北向资金午后转为净流出 <span class="impact bear">利空</span></div>
+        </div>
+        <div class="card">
+          <div class="tiny muted">上次运行 · 2026-11-05</div>
+          <div class="row" style="margin-top:3px"><span class="chip ok">方向命中</span><span class="chip">2 分支</span><span class="chip">+0.21%</span></div>
+          <div class="row" style="margin-top:5px"><button class="btn ghost" style="width:100%">继续看上次 →</button></div>
+        </div>
+        <div class="footer-btn"><button class="btn ghost" style="width:100%">打开演示日</button></div>
+      </div>
+    </div>
+
+    <!-- 2 -->
+    <div class="frame">
+      <div class="frame-head"><span class="frame-title">运行中</span><span class="frame-no">02</span></div>
+      <div class="screen">
+        <div class="s-head">
+          <div><div class="eyebrow">510300 · 复盘 2026-11-05</div><div class="h1">4.195 <span style="font-size:8px;color:var(--up)">+0.21%</span></div></div>
+          <span class="chip">14:05</span>
+        </div>
+        <div class="stages"><span class="stage done">盘前</span><span class="stage done">竞价</span><span class="stage done">上午</span><span class="stage done">午间</span><span class="stage now">下午</span><span class="stage">收盘</span></div>
+        <svg class="chart" viewBox="0 0 200 68" preserveAspectRatio="none">
+          <polyline points="2,48 14,44 26,46 38,40 50,42 62,36 74,38 86,30 98,33 110,28 122,31 134,24 146,27 158,22 170,26 182,20 198,23" fill="none" stroke="#5b9dff" stroke-width="1.5"/>
+          <line x1="150" y1="8" x2="150" y2="62" stroke="#fff" stroke-width="1" opacity=".35"/>
+          <circle cx="150" cy="25" r="2.5" fill="#fff" opacity=".9"/>
+        </svg>
+        <div class="card">
+          <div class="h2" style="margin-bottom:3px">决策流</div>
+          <div class="decision"><time>14:05</time><div><b>游资·老张</b> 买入 1200 万 · “传闻未证实，先减半仓”</div></div>
+          <div class="decision"><time>14:06</time><div><b>量化·A</b> 卖出 800 万 · 波动率突破阈值</div></div>
+          <div class="decision"><time>14:08</time><div><b>散户·小李</b> 买入 3 万 · 跟风盘口</div></div>
+        </div>
+        <div class="footer-btn"><button class="btn amber" style="flex:1">+ 随时注入</button><button class="btn">暂停</button><button class="btn">4×</button></div>
+      </div>
+    </div>
+
+    <!-- 3 -->
+    <div class="frame">
+      <div class="frame-head"><span class="frame-title">注入 / 自动分支</span><span class="frame-no">03</span></div>
+      <div class="screen">
+        <div class="toast">已自动停在 14:05 · 基线保留</div>
+        <div class="s-head">
+          <div><div class="eyebrow">反事实实验</div><div class="h1">注入一条消息</div></div>
+          <span class="chip branch">B1</span>
+        </div>
+        <input class="input" value="监管收紧量化交易传闻">
+        <div class="row"><span class="chip ok">全体</span><span class="chip">散户</span><span class="chip">机构</span><span class="chip">北向</span></div>
+        <div class="card">
+          <div class="kv"><span>受影响 Agent</span><b>18 / 30</b></div>
+          <div class="kv"><span>分支起点</span><b>当前 tick 14:05</b></div>
+          <div class="kv"><span>基线</span><b>保留，可切回</b></div>
+          <div class="kv"><span>评分</span><b style="color:#ffcf8a">不计分</b></div>
+        </div>
+        <div class="tiny">提交时引擎自动回退到你正在看的 tick，从该状态 fork；不会污染基线。</div>
+        <div class="footer-btn"><button class="btn primary" style="width:100%">注入并创建分支</button></div>
+      </div>
+    </div>
+
+    <!-- 4 -->
+    <div class="frame">
+      <div class="frame-head"><span class="frame-title">收盘 / 复盘</span><span class="frame-no">04</span></div>
+      <div class="screen">
+        <div class="s-head">
+          <div><div class="eyebrow">2026-11-05 · 收盘</div><div class="h1">方向命中 <span style="font-size:9px;color:var(--down)">✓</span></div></div>
+          <span class="chip ok">Brier 0.21</span>
+        </div>
+        <div class="split">
+          <div class="split-card"><div class="label">真实</div><div class="val" style="color:var(--up)">+0.31%</div></div>
+          <div class="split-card"><div class="label">预测</div><div class="val">54% 上涨</div></div>
+        </div>
+        <div class="card">
+          <div class="h2" style="margin-bottom:3px">3 分钟复盘</div>
+          <div class="news">早盘券商目标点位点燃情绪，游资先手接力，散户 10:30 后跟风。<span style="color:#9cc2ff">[E12]</span></div>
+          <div class="news">午后北向净流出，机构没有接力，涨幅回落。<span style="color:#9cc2ff">[A07]</span></div>
+          <div class="news">谁赢了：游资 +3.2%，散户 -1.8%。<span style="color:#9cc2ff">[P03]</span></div>
+        </div>
+        <div class="card">
+          <div class="kv"><span>明天</span><b>54% 上涨</b></div>
+          <div class="kv"><span>5 日累计中位</span><b>+1.2%</b></div>
+          <div class="kv"><span>10 / 90 分位</span><b>-2.8% / +5.1%</b></div>
+        </div>
+        <div class="footer-btn"><button class="btn primary" style="flex:1">查看完整复盘</button><button class="btn">对比分支</button></div>
+      </div>
+    </div>
+
+    <!-- 5 -->
+    <div class="frame">
+      <div class="frame-head"><span class="frame-title">分支对比</span><span class="frame-no">05</span></div>
+      <div class="screen">
+        <div class="s-head">
+          <div><div class="eyebrow">基线 vs B1</div><div class="h1">差 -0.80%</div></div>
+          <span class="chip branch">B1</span>
+        </div>
+        <svg class="chart wide" viewBox="0 0 200 58" preserveAspectRatio="none">
+          <polyline points="2,40 14,36 26,38 38,32 50,34 62,28 74,30 86,24 98,27 110,22 122,25 134,20 146,24 158,18 170,22 182,16 198,20" fill="none" stroke="#5b9dff" stroke-width="1.4"/>
+          <polyline points="86,24 98,28 110,26 122,32 134,30 146,36 158,34 170,40 182,38 198,44" fill="none" stroke="#ffb454" stroke-width="1.4" stroke-dasharray="3 2"/>
+          <line x1="86" y1="8" x2="86" y2="52" stroke="#ffb454" stroke-width="1" stroke-dasharray="2 2" opacity=".6"/>
+        </svg>
+        <div class="legend"><span><i style="background:#5b9dff"></i>基线</span><span><i style="background:#ffb454"></i>B1 反事实</span><span>分支点 14:05</span></div>
+        <div class="split">
+          <div class="split-card"><div class="label">基线</div><div class="val" style="color:var(--up)">+0.21%</div></div>
+          <div class="split-card"><div class="label">B1</div><div class="val" style="color:var(--down)">-0.59%</div></div>
+        </div>
+        <div class="card">
+          <div class="kv"><span>B1 · 14:05</span><b style="color:#ffcf8a">监管传闻</b></div>
+          <div class="kv"><span>B2 · 13:40</span><b>北向回流</b></div>
+          <div class="kv"><span>基线</span><b>固定，可随时回到</b></div>
+        </div>
+        <div class="footer-btn"><button class="btn" style="flex:1">回到基线</button><button class="btn ghost">删除 B1</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div class="note"><b>首屏只回答三件事</b>：今天跑不跑、数据齐不齐、上次看到哪。六块图表不放在首屏。</div>
+    <div class="note"><b>运行中保留随时注入</b>：提交时自动停在你正在看的 tick 并 fork，不需要先手动暂停。</div>
+    <div class="note"><b>注入要有代价提示</b>：分支不计分、基线保留、可随时切回；用户知道自己没污染结果。</div>
+    <div class="note"><b>复盘先摘要后长文</b>：收盘先给 3 条结构化结论，完整叙事按需生成，每条结论可点回证据。</div>
+    <div class="note"><b>分支用时间+触发命名</b>：B1 · 14:05 · 监管传闻，避免一堆 B1/B2 记不住。</div>
+  </div>
+</div>

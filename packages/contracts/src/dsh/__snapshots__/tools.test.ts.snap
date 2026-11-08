@@ -1,0 +1,220 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`sandbox DSH schemas > converts the author DSL to stable JSON Schema snapshots 1`] = `
+{
+  "sandbox_get_state": {
+    "additionalProperties": false,
+    "properties": {
+      "branchId": {
+        "type": "string",
+      },
+      "include": {
+        "items": {
+          "enum": [
+            "price",
+            "flows",
+            "agents",
+            "news",
+            "forecast",
+            "score",
+            "readiness",
+          ],
+          "type": "string",
+        },
+        "type": "array",
+      },
+      "runId": {
+        "type": "string",
+      },
+      "tick": {
+        "type": "integer",
+      },
+    },
+    "required": [
+      "runId",
+    ],
+    "type": "object",
+  },
+  "sandbox_inject_news": {
+    "additionalProperties": false,
+    "properties": {
+      "atTick": {
+        "oneOf": [
+          {
+            "type": "string",
+          },
+          {
+            "type": "integer",
+          },
+        ],
+      },
+      "audience": {
+        "enum": [
+          "all",
+          "retail",
+          "institution",
+          "northbound",
+        ],
+        "type": "string",
+      },
+      "body": {
+        "type": "string",
+      },
+      "runId": {
+        "type": "string",
+      },
+      "title": {
+        "type": "string",
+      },
+      "tone": {
+        "description": "0 利空 ~ 1 利多",
+        "type": "number",
+      },
+    },
+    "required": [
+      "runId",
+      "atTick",
+      "title",
+    ],
+    "type": "object",
+  },
+  "sandbox_leakage_probe": {
+    "additionalProperties": false,
+    "properties": {
+      "days": {
+        "type": "integer",
+      },
+      "model": {
+        "type": "string",
+      },
+      "seed": {
+        "type": "integer",
+      },
+    },
+    "type": "object",
+  },
+  "sandbox_run": {
+    "additionalProperties": false,
+    "properties": {
+      "agentCount": {
+        "type": "integer",
+      },
+      "arbitrage": {
+        "type": "boolean",
+      },
+      "contagion": {
+        "type": "boolean",
+      },
+      "date": {
+        "description": "YYYY-MM-DD、next 或 live 下一交易日",
+        "type": "string",
+      },
+      "mode": {
+        "enum": [
+          "replay",
+          "live",
+        ],
+        "type": "string",
+      },
+      "seed": {
+        "type": "integer",
+      },
+      "socialGraph": {
+        "type": "boolean",
+      },
+      "tickMinutes": {
+        "enum": [
+          1,
+          5,
+        ],
+        "type": "integer",
+      },
+      "waitMs": {
+        "description": "等待上限；超时返回 running + progress",
+        "type": "integer",
+      },
+    },
+    "required": [
+      "date",
+    ],
+    "type": "object",
+  },
+  "sandbox_score": {
+    "additionalProperties": false,
+    "properties": {
+      "branchId": {
+        "type": "string",
+      },
+      "runId": {
+        "type": "string",
+      },
+    },
+    "required": [
+      "runId",
+    ],
+    "type": "object",
+  },
+  "sandbox_set_sentiment": {
+    "additionalProperties": false,
+    "properties": {
+      "atTick": {
+        "oneOf": [
+          {
+            "type": "string",
+          },
+          {
+            "type": "integer",
+          },
+        ],
+      },
+      "audience": {
+        "enum": [
+          "all",
+          "retail",
+          "institution",
+          "northbound",
+        ],
+        "type": "string",
+      },
+      "runId": {
+        "type": "string",
+      },
+      "temperature": {
+        "description": "-100 悲观 ~ 100 乐观",
+        "type": "number",
+      },
+    },
+    "required": [
+      "runId",
+      "atTick",
+      "temperature",
+    ],
+    "type": "object",
+  },
+}
+`;
+
+exports[`sandbox DSH schemas > converts the author DSL to stable JSON Schema snapshots 2`] = `
+{
+  "additionalProperties": false,
+  "properties": {
+    "include": {
+      "items": {
+        "enum": [
+          "price",
+          "flows",
+        ],
+        "type": "string",
+      },
+      "type": "array",
+    },
+    "runId": {
+      "type": "string",
+    },
+  },
+  "required": [
+    "runId",
+  ],
+  "type": "object",
+}
+`;

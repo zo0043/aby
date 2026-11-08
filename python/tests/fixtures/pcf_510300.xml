@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="GB2312"?>
+<PCF>
+  <FundSymbol>510300</FundSymbol>
+  <TradeDate>2026-01-06</TradeDate>
+  <CreationUnit>900000</CreationUnit>
+  <NAV>4.017</NAV>
+  <CashComponent>0</CashComponent>
+  <ComponentList>
+    <Component><InstrumentID>600519</InstrumentID><Quantity>1200</Quantity><Weight>5.2</Weight><CashComponent>0</CashComponent></Component>
+    <Component><InstrumentID>300750</InstrumentID><Quantity>3300</Quantity><Weight>4.1</Weight><CashComponent>0</CashComponent></Component>
+  </ComponentList>
+</PCF>

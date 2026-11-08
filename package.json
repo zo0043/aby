@@ -1,0 +1,34 @@
+{
+  "name": "aby",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "fixture": "tsx scripts/make-fixture.ts",
+    "params": "tsx scripts/export-psychology-params.ts",
+    "replay:batch": "tsx scripts/replay-batch.ts",
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "build": "npm run build:web && npm run build:host",
+    "build:web": "npm run build -w @aby/web",
+    "build:host": "node scripts/build-host.mjs",
+    "dev:panel": "npm run dev -w @aby/web"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "playwright-core": "^1.64.1",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}

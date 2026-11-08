@@ -1,0 +1,539 @@
+{
+  "version": "psy-2026.02",
+  "roles": {
+    "retail_momentum": {
+      "riskAversion": [
+        0.05,
+        0.2
+      ],
+      "lossAversion": [
+        1.8,
+        2.5
+      ],
+      "overconfidence": [
+        0.7,
+        0.9
+      ],
+      "herding": [
+        0.7,
+        0.9
+      ],
+      "attention": [
+        0.7,
+        0.95
+      ],
+      "disposition": [
+        0.3,
+        0.5
+      ],
+      "patience": [
+        0.1,
+        0.25
+      ],
+      "trust": [
+        0.4,
+        0.7
+      ],
+      "cashYuan": [
+        300000,
+        2000000
+      ],
+      "positionRatio": [
+        0.45,
+        0.8
+      ],
+      "label": "打板/追涨"
+    },
+    "retail_value": {
+      "riskAversion": [
+        0.5,
+        0.7
+      ],
+      "lossAversion": [
+        1.5,
+        2.2
+      ],
+      "overconfidence": [
+        0.3,
+        0.5
+      ],
+      "herding": [
+        0.2,
+        0.4
+      ],
+      "attention": [
+        0.3,
+        0.55
+      ],
+      "disposition": [
+        0.4,
+        0.6
+      ],
+      "patience": [
+        0.7,
+        0.9
+      ],
+      "trust": [
+        0.5,
+        0.8
+      ],
+      "cashYuan": [
+        500000,
+        3000000
+      ],
+      "positionRatio": [
+        0.5,
+        0.85
+      ],
+      "label": "价投/定投"
+    },
+    "retail_trapped": {
+      "riskAversion": [
+        0.6,
+        0.8
+      ],
+      "lossAversion": [
+        2,
+        3
+      ],
+      "overconfidence": [
+        0.2,
+        0.4
+      ],
+      "herding": [
+        0.3,
+        0.5
+      ],
+      "attention": [
+        0.2,
+        0.4
+      ],
+      "disposition": [
+        0.7,
+        0.9
+      ],
+      "patience": [
+        0.6,
+        0.85
+      ],
+      "trust": [
+        0.3,
+        0.6
+      ],
+      "cashYuan": [
+        100000,
+        800000
+      ],
+      "positionRatio": [
+        0.7,
+        0.95
+      ],
+      "label": "被套/躺平"
+    },
+    "retail_leverage": {
+      "riskAversion": [
+        0,
+        0.1
+      ],
+      "lossAversion": [
+        1.8,
+        2.6
+      ],
+      "overconfidence": [
+        0.7,
+        0.9
+      ],
+      "herding": [
+        0.7,
+        0.9
+      ],
+      "attention": [
+        0.6,
+        0.9
+      ],
+      "disposition": [
+        0.3,
+        0.5
+      ],
+      "patience": [
+        0.1,
+        0.2
+      ],
+      "trust": [
+        0.4,
+        0.7
+      ],
+      "cashYuan": [
+        100000,
+        600000
+      ],
+      "positionRatio": [
+        0.85,
+        1
+      ],
+      "label": "融资杠杆"
+    },
+    "hot_money": {
+      "riskAversion": [
+        0.05,
+        0.25
+      ],
+      "lossAversion": [
+        1.2,
+        1.8
+      ],
+      "overconfidence": [
+        0.6,
+        0.8
+      ],
+      "herding": [
+        0.4,
+        0.6
+      ],
+      "attention": [
+        0.75,
+        0.95
+      ],
+      "disposition": [
+        0.2,
+        0.4
+      ],
+      "patience": [
+        0.2,
+        0.4
+      ],
+      "trust": [
+        0.5,
+        0.8
+      ],
+      "cashYuan": [
+        20000000,
+        100000000
+      ],
+      "positionRatio": [
+        0.2,
+        0.55
+      ],
+      "label": "游资/大户"
+    },
+    "quant": {
+      "riskAversion": [
+        0.4,
+        0.6
+      ],
+      "lossAversion": [
+        1,
+        1.4
+      ],
+      "overconfidence": [
+        0.5,
+        0.7
+      ],
+      "herding": [
+        0.1,
+        0.2
+      ],
+      "attention": [
+        0.8,
+        1
+      ],
+      "disposition": [
+        0.1,
+        0.2
+      ],
+      "patience": [
+        0.4,
+        0.6
+      ],
+      "trust": [
+        0.7,
+        0.9
+      ],
+      "cashYuan": [
+        50000000,
+        200000000
+      ],
+      "positionRatio": [
+        0.5,
+        0.75
+      ],
+      "label": "量化"
+    },
+    "mutual_fund": {
+      "riskAversion": [
+        0.6,
+        0.8
+      ],
+      "lossAversion": [
+        1,
+        1.5
+      ],
+      "overconfidence": [
+        0.3,
+        0.5
+      ],
+      "herding": [
+        0.1,
+        0.3
+      ],
+      "attention": [
+        0.4,
+        0.6
+      ],
+      "disposition": [
+        0.2,
+        0.35
+      ],
+      "patience": [
+        0.8,
+        0.95
+      ],
+      "trust": [
+        0.6,
+        0.85
+      ],
+      "cashYuan": [
+        500000000,
+        2000000000
+      ],
+      "positionRatio": [
+        0.75,
+        0.92
+      ],
+      "label": "公募"
+    },
+    "insurer": {
+      "riskAversion": [
+        0.75,
+        0.9
+      ],
+      "lossAversion": [
+        1,
+        1.3
+      ],
+      "overconfidence": [
+        0.2,
+        0.4
+      ],
+      "herding": [
+        0.05,
+        0.15
+      ],
+      "attention": [
+        0.2,
+        0.4
+      ],
+      "disposition": [
+        0.1,
+        0.2
+      ],
+      "patience": [
+        0.9,
+        1
+      ],
+      "trust": [
+        0.5,
+        0.8
+      ],
+      "cashYuan": [
+        2000000000,
+        10000000000
+      ],
+      "positionRatio": [
+        0.8,
+        0.95
+      ],
+      "label": "险资"
+    },
+    "northbound_arb": {
+      "riskAversion": [
+        0.4,
+        0.6
+      ],
+      "lossAversion": [
+        1,
+        1.3
+      ],
+      "overconfidence": [
+        0.5,
+        0.7
+      ],
+      "herding": [
+        0.1,
+        0.2
+      ],
+      "attention": [
+        0.8,
+        1
+      ],
+      "disposition": [
+        0.1,
+        0.2
+      ],
+      "patience": [
+        0.3,
+        0.5
+      ],
+      "trust": [
+        0.7,
+        0.9
+      ],
+      "cashYuan": [
+        100000000,
+        500000000
+      ],
+      "positionRatio": [
+        0.3,
+        0.6
+      ],
+      "label": "北向/套利"
+    }
+  },
+  "infoPolicy": {
+    "retail_momentum": {
+      "news": 3,
+      "social": 3,
+      "moneyflow": 1,
+      "fundamentals": 1,
+      "premium_basis": 0,
+      "orderflow": 1,
+      "private": 3
+    },
+    "retail_value": {
+      "news": 3,
+      "social": 1,
+      "moneyflow": 1,
+      "fundamentals": 3,
+      "premium_basis": 0,
+      "orderflow": 1,
+      "private": 3
+    },
+    "retail_trapped": {
+      "news": 2,
+      "social": 2,
+      "moneyflow": 1,
+      "fundamentals": 1,
+      "premium_basis": 0,
+      "orderflow": 1,
+      "private": 3
+    },
+    "retail_leverage": {
+      "news": 3,
+      "social": 3,
+      "moneyflow": 1,
+      "fundamentals": 0,
+      "premium_basis": 0,
+      "orderflow": 2,
+      "private": 3
+    },
+    "hot_money": {
+      "news": 3,
+      "social": 3,
+      "moneyflow": 3,
+      "fundamentals": 1,
+      "premium_basis": 1,
+      "orderflow": 3,
+      "private": 3
+    },
+    "quant": {
+      "news": 3,
+      "social": 1,
+      "moneyflow": 2,
+      "fundamentals": 1,
+      "premium_basis": 3,
+      "orderflow": 3,
+      "private": 3
+    },
+    "mutual_fund": {
+      "news": 3,
+      "social": 1,
+      "moneyflow": 2,
+      "fundamentals": 3,
+      "premium_basis": 2,
+      "orderflow": 2,
+      "private": 3
+    },
+    "insurer": {
+      "news": 3,
+      "social": 0,
+      "moneyflow": 2,
+      "fundamentals": 3,
+      "premium_basis": 2,
+      "orderflow": 1,
+      "private": 3
+    },
+    "northbound_arb": {
+      "news": 3,
+      "social": 0,
+      "moneyflow": 2,
+      "fundamentals": 2,
+      "premium_basis": 3,
+      "orderflow": 2,
+      "private": 3
+    }
+  },
+  "stateDecay": {
+    "fear": 0.86,
+    "greed": 0.88,
+    "confidence": 0.9,
+    "stress": 0.84,
+    "regret": 0.9
+  },
+  "initialState": {
+    "fear": [
+      0.08,
+      0.28
+    ],
+    "greed": [
+      0.08,
+      0.32
+    ],
+    "confidence": [
+      0.42,
+      0.65
+    ],
+    "stress": [
+      0.04,
+      0.16
+    ],
+    "regret": [
+      0,
+      0.08
+    ]
+  },
+  "beliefUpdate": {
+    "learning": [
+      0.1,
+      0.3
+    ],
+    "uncertaintyDecay": 0.9,
+    "anchorWeight": 0.04,
+    "clip": [
+      -0.08,
+      0.08
+    ]
+  },
+  "contagion": {
+    "thresholdBase": 0.08,
+    "thresholdHerding": 0.25,
+    "thresholdStress": 0.1,
+    "followRate": 8,
+    "leaderToRetail": 0.2
+  },
+  "biases": [
+    "disposition",
+    "loss_aversion",
+    "overconfidence",
+    "herding",
+    "fomo",
+    "anchoring",
+    "attention"
+  ],
+  "calibrationProtocol": {
+    "train": 0.6,
+    "validation": 0.2,
+    "test": 0.2,
+    "leakageProbeDays": 20,
+    "minScoredDays": 20
+  }
+}
