@@ -6,7 +6,7 @@
 
 ```bash
 npm run fixture                      # 单日：data/snapshots/2026-01-06
-npx tsx scripts/make-series.ts 20    # 20 个交易日序列（确定性种子）
+npx tsx scripts/make-series.ts 20    # 补齐其余 19 日（跳过已存在目录；测试套件需要完整 20 日）
 ```
 
 ## 真实数据刷新（免费公开源）

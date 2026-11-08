@@ -7,6 +7,7 @@
 ```bash
 npm ci
 npm run fixture
+npx tsx scripts/make-series.ts 20
 npm run build
 npm run typecheck && npm test
 ```

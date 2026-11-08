@@ -19,9 +19,9 @@
 ## 常用命令
 
 ```bash
-# 新鲜 clone 第一步：再生数据（data/ 不入库）
+# 新鲜 clone 第一步：再生数据（data/ 不入库；测试需要完整 20 日）
 npm run fixture                      # 单日 2026-01-06
-npx tsx scripts/make-series.ts 20    # 20 日序列（可选）
+npx tsx scripts/make-series.ts 20    # 补齐其余 19 日
 
 # TypeScript 类型检查（硬门槛）
 npx tsc --noEmit

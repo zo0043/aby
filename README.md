@@ -19,6 +19,7 @@ A local, self-use research sandbox that replays an A-share trading day (510300 /
 ```bash
 npm ci
 npm run fixture          # 生成单日 fixture 快照（data/ 不入库，见 data/README.md）
+npx tsx scripts/make-series.ts 20   # 补齐 20 日序列（泄漏探针等测试需要）
 npm run build            # 构建 web 面板与 host bundle
 
 # 终端 1：起面板（loopback + ephemeral port，打印带 ticket 的 URL）
@@ -28,7 +29,7 @@ npx tsx scripts/serve-panel.ts
 node scripts/verify-ui.mjs
 ```
 
-打开终端 1 打印的 `http://127.0.0.1:<port>/?ticket=…` 即可。20 日序列用 `npx tsx scripts/make-series.ts 20` 生成，批量回放用 `npm run replay:batch`。
+打开终端 1 打印的 `http://127.0.0.1:<port>/?ticket=…` 即可。批量回放用 `npm run replay:batch`。
 
 ### 测试与硬门槛
 
