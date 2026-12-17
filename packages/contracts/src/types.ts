@@ -35,6 +35,8 @@ export type AgentRole =
   | 'mutual_fund'
   | 'insurer'
   | 'northbound_arb'
+  | 'quant_statarb'
+  | 'state_stabilizer'
 export type Cohort = 'retail' | 'hot_money' | 'quant' | 'institution' | 'foreign'
 export type Audience = 'all' | 'retail' | 'institution' | 'northbound'
 export type InfoChannel =
@@ -121,6 +123,17 @@ export interface DailyBar {
   sourceMark: SourceTag
   availableAt: Instant
 }
+export interface NewsInterpretation {
+  /** Interpreted tone for this cohort; absent means derive from the raw tone. */
+  tone?: number
+  /** Arrival delay in market minutes. */
+  lagMinutes?: number
+  /** Multiplier on source credibility for this cohort. */
+  credibilityMult?: number
+  /** Multiplier on salience for this cohort. */
+  salienceMult?: number
+}
+
 export interface NewsItem {
   newsId: string
   title: string
@@ -138,6 +151,8 @@ export interface NewsItem {
   sourceMark: SourceTag
   untrusted: true
   audience?: Audience
+  /** DS-6: optional per-cohort interpretation; absent means use the frozen prior. */
+  interpretations?: Partial<Record<Cohort, NewsInterpretation>>
   /** Which fields the sidecar derived rather than read; tone/salience are proxies. */
   fieldMarks?: Record<string, SourceTag>
 }
@@ -155,6 +170,21 @@ export interface SocialDigest {
  * Money fields are nullable because the sidecar writes null when an upstream
  * endpoint has no value for them; null is "unknown", never a zero flow.
  */
+export type FactorLaneId = 'large_value' | 'large_growth' | 'mid_small' | 'residual'
+
+/** DS-8 S1: daily style-index calibration row. */
+export interface StyleLaneRecord {
+  laneId: FactorLaneId
+  tradeDate: TradingDay
+  indexCode: string
+  indexName: string
+  close: number | null
+  /** Daily simple return as a fraction, not percent. */
+  returnPct: number | null
+  availableAt: Instant
+  sourceMark: SourceTag
+}
+
 export interface FundFlow {
   asOf: Instant
   mainNetInflow: Money | null
@@ -282,6 +312,8 @@ export interface SnapshotBundle {
   social: SocialDigest[]
   fundFlow: FundFlow[]
   holdings: HoldingProxy[]
+  /** DS-8 S1: optional daily style-lane calibration; absent on legacy snapshots. */
+  styleLanes?: StyleLaneRecord[]
   pcf?: PcfSnapshot
   nav?: EtfNav
   /** Owned by the data layer; the engine only reads it after the simulation ends for scoring. */
@@ -300,6 +332,7 @@ export interface MarketView {
   social: Sourced<SocialDigest>
   fundFlow: Sourced<FundFlow>
   holdings: Sourced<HoldingProxy>
+  styleLanes?: Sourced<StyleLaneRecord[]>
   pcf?: Sourced<PcfSnapshot>
   nav?: Sourced<EtfNav>
   readiness: ReadinessReport
@@ -358,6 +391,13 @@ export interface PositionLot {
   acquiredDay: TradingDay
   /** Highest traded price observed while the lot is held; used as a reference point. */
   peakPrice?: Price
+  /**
+   * DS-8 S2: outstanding short contracts on this instrument. Long and short are
+   * tracked on the same lot so market value is simply (qty - shortQty) × price.
+   * Only instruments with T+0 short permission (the synthetic futures book)
+   * ever carry a non-zero value here.
+   */
+  shortQty?: Shares
 }
 export interface Portfolio {
   cash: Money
@@ -381,6 +421,8 @@ export type BehaviorStage =
   | 'margin_call'
   | 'redemption'
   | 'retreat'
+  | 'stop_loss'
+  | 'liquidation'
 export type StateChangeReason =
   | 'return'
   | 'volatility'
@@ -394,6 +436,8 @@ export interface AgentProfile {
   agentId: string
   name: string
   role: AgentRole
+  /** Seat style within a role (P3-3): hot_money board/relay/scalp; quant hft/factor. */
+  style?: 'board' | 'relay' | 'scalp' | 'hft' | 'factor'
   cohort: Cohort
   llmEligible: boolean
   paramsVersion: string
@@ -432,6 +476,9 @@ export interface NewsView {
   credibility?: number
   untrusted: true
   audience?: Audience
+  /** DS-6: raw sidecar tone and the cohort-specific arrival instant. */
+  rawTone?: number | null
+  effectiveAt?: Instant
 }
 /**
  * Derived readings for the non-price channels, normalised to [-1, 1].
@@ -477,7 +524,7 @@ export interface InformationPacket {
     states: States
     beliefs: Beliefs
   }
-  flags: { missingChannels: InfoChannel[]; truncated: boolean; packetInjected: boolean; newsUnscored: number }
+  flags: { missingChannels: InfoChannel[]; truncated: boolean; packetInjected: boolean; newsUnscored: number; pendingNews?: number }
 }
 
 export interface OrderIntent {
@@ -551,7 +598,27 @@ export interface DecisionRecord {
   constraints?: string[]
   /** Behavioral lifecycle stage at decision time. */
   behaviorStage?: BehaviorStage
+  /** DS-9: explanatory LLM analysis; never drives action/qty/state. */
+  analysis?: {
+    model: string
+    cacheKey: string
+    degraded: boolean
+    narrative?: string
+    anomalies?: string[]
+    scenarioTags?: string[]
+    confidence?: number
+  }
 }
+export interface BasisState {
+  /** Futures/spot - 1. */
+  basis: number
+  /** Mean-reversion speed per 5-minute tick. */
+  meanReversion: number
+  /** Per-tick basis volatility. */
+  vol: number
+  sourceMark: 'synthetic' | 'real'
+}
+
 export interface MarketTick {
   tickIndex: TickIndex
   session: Session
@@ -601,6 +668,7 @@ export type EngineEvent = {
   session: Session
 } & (
   | { type: 'tick'; market: MarketTick }
+  | { type: 'basis'; basis: BasisState; futures: MarketTick }
   | { type: 'packet'; agentId: string; packetHash: string; missing: InfoChannel[] }
   | { type: 'state_delta'; agentId: string; delta: Partial<States>; cause: StateChangeReason; detail: string }
   | { type: 'decision'; agentId: string; decision: DecisionRecord }
@@ -613,6 +681,8 @@ export type EngineEvent = {
   | { type: 'news'; news: NewsView; audience: Audience }
   | { type: 'intervention'; intervention: Intervention }
   | { type: 'llm_degraded'; agentId: string; cacheKey: string; reason: string }
+  | { type: 'llm_analysis'; agentId: string; analysis: NonNullable<DecisionRecord['analysis']> }
+  | { type: 'llm_analysis_degraded'; agentId: string; cacheKey: string; reason: string }
   | {
       type: 'social_contagion'
       paths: Array<{ source: string; target: string; side: 'buy' | 'sell'; weight: number; follow: number; root?: string; depth?: number; via?: string }>
@@ -625,6 +695,18 @@ export type EngineEvent = {
       debt: Money
       equity: Money
       ratio: number
+    }
+  | {
+      /** DS-5: constraint-driven sale after regular matching. */
+      type: 'pressure_liquidation'
+      agentId: string
+      kind: 'margin_call' | 'redemption' | 'stop_loss' | 'liquidation' | 'break_even_release'
+      qty: Shares
+      price: Price
+      equity: Money
+      reason: string
+      ratio?: number
+      pressure?: number
     }
   | {
       type: 'group_state'
@@ -643,16 +725,28 @@ export type EngineEvent = {
   | { type: 'forecast'; forecast: Forecast }
 )
 
+export interface StructuralParameters {
+  impactCoefficient: number
+  marginMaintenanceRatio: number
+  redemptionSensitivity: number
+  stopLossPct: number
+  liquidationPct: number
+  stateSupportBudgetFraction: number
+}
+
 export interface Intervention {
   interventionId: string
   at: TickIndex
-  kind: 'news' | 'sentiment'
+  kind: 'news' | 'sentiment' | 'parameters'
   audience: Audience
   payload: {
     headline?: string
     tone?: number
     salience?: number
     temperature?: number
+    /** DS-7: present only for kind='parameters'. */
+    parameter?: keyof StructuralParameters
+    value?: number
   }
 }
 export interface ScenarioOptions {
@@ -662,6 +756,8 @@ export interface ScenarioOptions {
   closingAuction: boolean
   arbT0: boolean
   maxAgents: number
+  /** DS-8 S2: enable the synthetic futures book and its stat-arb seat. */
+  futuresBook?: boolean
 }
 export interface Scenario {
   scenarioId: string
@@ -696,6 +792,11 @@ export interface Checkpoint {
   pendingOrders?: OrderIntent[]
   /** Deepest social cascade observed so far in this branch. */
   maxCascadeDepth?: number
+  /** DS-7: effective structural parameters at this checkpoint. */
+  structural?: StructuralParameters
+  /** DS-8 S2: synthetic futures basis and reference market. */
+  basis?: BasisState
+  futures?: MarketTick
 }
 export interface Branch {
   branchId: BranchId
@@ -703,7 +804,7 @@ export interface Branch {
   parentBranchId?: BranchId
   forkCheckpointId?: string
   createdAtTick: TickIndex
-  trigger: 'baseline' | 'news' | 'sentiment' | 'rollback'
+  trigger: 'baseline' | 'news' | 'sentiment' | 'parameters' | 'rollback'
   label: string
   scored: boolean
 }
@@ -724,6 +825,14 @@ export interface Forecast {
      * point estimate, which `sampled` then reports as false.
      */
     samples: number[]
+    /**
+     * DS-1: sampled intraday paths behind the band — one array of cumulative
+     * returns (vs priorClose, one entry per tick) per resampled session.
+     * Absent for point estimates and pre-path-scoring forecasts.
+     */
+    paths?: number[][]
+    /** Ticks per entry of `paths`; 48 for a 5-minute session. */
+    pathTicks?: number
     /** Paths behind the band: resampled sessions, or runs when nothing was resampled. */
     iterations: number
     sampled: boolean
@@ -758,8 +867,45 @@ export interface Score {
   realized?: { returnT: number; return5d?: number }
   direction: { hit: boolean; predicted: 'up' | 'down' | 'flat' }
   brier: { multiclass: number; binary: number }
+  /**
+   * Distributional path score (DS-1). Every numeric field is null — never NaN —
+   * when the score is not computable; `pathsUsed`/`ticksScored` say why.
+   */
+  path?: {
+    crps: number | null
+    crpsScale: number | null
+    /** crps / crpsScale — the cross-day comparable headline. Null when lowVariation. */
+    normalizedCrps: number | null
+    coverage: number | null
+    /** Per-tick P10/P50/P90 of the predictive distribution, for the gap board's band chart. */
+    band?: Array<{ tick: number; p10: number; p50: number; p90: number }>
+    ticksScored: number
+    ticksTotal: number
+    pathsUsed: number
+    lowVariation: boolean
+  }
   calibration: { bins: CalibrationBin[]; ece: number }
-  baselines: Array<{ name: 'random' | 'hist_freq' | 'persistence'; brier: number; hitRate: number }>
+  /**
+   * Reference predictors the forecast is compared against.
+   *
+   * `name` carries `empiricalFreq` in addition to the three legacy entries: it is
+   * the zero-information opponent that outputs the empirical label frequencies
+   * observed in as-of-safe history. `degraded` marks an entry that had no usable
+   * history and therefore fell back to a documented prior — consumers must show
+   * that condition instead of presenting the number as a measured baseline.
+   */
+  baselines: Array<{
+    name: 'random' | 'hist_freq' | 'persistence' | 'empiricalFreq'
+    brier: number
+    hitRate: number
+    degraded?: boolean
+    /** As-of-safe history days behind this entry (0 ⇒ degraded). */
+    sampleSize?: number
+    /** Direction classes the entry actually assigned probability mass to. */
+    supportSize?: number
+  }>
+  /** Diagnostics for the history sample the baselines were computed from. */
+  history?: { n: number; up: number; down: number; flat: number; degraded: boolean }
   process: ProcessMetrics
   processDistorted?: boolean
   /**
@@ -816,14 +962,68 @@ export interface LlmDecisionResponse {
   beliefUpdate?: Partial<Beliefs>
   usage?: LlmTokenUsage
 }
+export interface LlmAnalysisRequest {
+  agentId: string
+  role: AgentRole
+  packet: InformationPacket
+  promptHash: string
+  model?: string
+  prompt?: { system: string; user: string; templateHash: string }
+}
+
+export interface LlmAnalysisResponse {
+  narrative: string
+  anomalies: string[]
+  scenarioTags: string[]
+  confidence: number
+  usage?: LlmTokenUsage
+}
+
 export interface LlmMetrics {
   calls: number
   cacheHits: number
   degraded: number
   inputTokens: number
   outputTokens: number
+  /** DS-9: explanatory analysis counters (separate from legacy trade decisions). */
+  analysisCalls?: number
+  analysisCacheHits?: number
+  analysisDegraded?: number
 }
 export interface LlmClient {
   readonly model?: string
   decide(request: LlmDecisionRequest, signal?: AbortSignal): Promise<LlmDecisionResponse>
+  analyze?(request: LlmAnalysisRequest, signal?: AbortSignal): Promise<LlmAnalysisResponse>
+}
+
+/**
+ * DS-2: one tick's snapshot of the model-internal belief trajectory. Provenance
+ * is part of the type: this is the model's own evolving belief during its
+ * simulated session, NOT a posterior on the real day (that needs live bars).
+ */
+export interface ForecastSnapshot {
+  tick: number
+  at: string
+  sessionSoFar: {
+    realized: number
+    remaining: {
+      pUp: number
+      pDown: number
+      pFlat: number
+      quantiles: { p10: number; p50: number; p90: number }
+      samples: number[]
+      flatBand: number
+      iterations: number
+    }
+    close: {
+      pUp: number
+      pDown: number
+      pFlat: number
+      quantiles: { p10: number; p50: number; p90: number }
+      samples: number[]
+      flatBand: number
+      iterations: number
+    }
+  }
+  provenance: 'model-internal-trajectory'
 }

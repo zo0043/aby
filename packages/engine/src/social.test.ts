@@ -18,7 +18,7 @@ describe('social graph', () => {
     const agents = roster()
     const first = buildSocialGraph(agents)
     const second = buildSocialGraph(agents)
-    expect(first.nodes.size).toBe(30)
+    expect(first.nodes.size).toBe(37)
     expect(first.edges.length).toBeGreaterThan(50)
     expect(first.edges).toEqual(second.edges)
     const hotMoney = agents.find((agent) => agent.profile.role === 'hot_money')!

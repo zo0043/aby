@@ -5,6 +5,7 @@ import pytest
 from aby_data.adapters.akshare_news import (
     BODY_LIMIT,
     available_by,
+    classify_news_category,
     clean_news,
     filter_window,
     news_delay_minutes,
@@ -13,6 +14,19 @@ from aby_data.adapters.akshare_news import (
     rows_in_window,
 )
 from tests.conftest import load_fixture
+
+
+def test_news_category_prior_is_conservative_and_source_aware() -> None:
+    assert classify_news_category("央行宣布降准", None, "新华社") == "policy"
+    assert classify_news_category("沪深300资金净流入", None, "财联社") == "liquidity"
+    assert classify_news_category("某公司净利润不及预期", None, "证券时报") == "company"
+    assert classify_news_category("传闻今晚有大利好", None, "股吧") == "rumor"
+    assert classify_news_category("产品资料概要更新", None, "东方财富") == "news"
+
+
+def test_clean_news_carries_the_classified_category() -> None:
+    items = clean_news(load_fixture("news_raw.json"), symbol="510300")
+    assert next(item for item in items if item["title"] == "政策面释放稳增长信号")["category"] == "policy"
 
 
 def test_available_at_is_published_plus_30_minutes() -> None:

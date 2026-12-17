@@ -106,6 +106,27 @@ def rows_in_window(
     return kept
 
 
+def classify_news_category(title: str, body: str | None, source_name: str) -> str:
+    """DS-6: conservative category prior consumed by the engine's cohort interpreter.
+
+    Explicit upstream categories are not available from this endpoint, so only
+    high-signal keywords are used. Unknown rows stay `news` rather than being
+    forced into a narrative.
+    """
+    if any(token in source_name for token in ("股吧", "论坛", "微博", "用户注入")):
+        return "rumor"
+    text = f"{title} {body or ''}"
+    if any(token in text for token in ("降准", "降息", "央行", "人民银行", "证监会", "监管", "产业政策", "国常会", "政策")):
+        return "policy"
+    if any(token in text for token in ("GDP", "CPI", "PMI", "美联储", "人民币", "宏观", "通胀", "就业")):
+        return "macro"
+    if any(token in text for token in ("两融", "融资", "北向", "资金流", "净流入", "净流出", "ETF流入", "ETF流出")):
+        return "liquidity"
+    if any(token in text for token in ("业绩", "营收", "净利润", "公司", "个股", "上市")):
+        return "company"
+    return "news"
+
+
 def clean_news(
     rows: Iterable[dict[str, Any]],
     *,
@@ -165,7 +186,7 @@ def clean_news(
                 source_name=source_name,
                 url=str(url) if url else None,
                 symbols=[symbol],
-                category="news",
+                category=classify_news_category(title, body, source_name),
                 published_at=isoformat_sh(published),
                 available_at=isoformat_sh(available),
                 source_mark=source_mark,

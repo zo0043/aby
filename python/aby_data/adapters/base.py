@@ -41,9 +41,41 @@ def require(module: str, install: str) -> Any:
     """Lazy-import a third-party module or raise SOURCE_UNAVAILABLE."""
 
     try:
-        return importlib.import_module(module)
+        imported = importlib.import_module(module)
     except ImportError as exc:  # pragma: no cover - depends on local env
         raise unavailable_library(module, install) from exc
+    if module == "akshare":
+        _prefer_ipv4()
+    return imported
+
+_ipv4_done = False
+
+def _prefer_ipv4() -> None:
+    """Re-order getaddrinfo results so AF_INET wins over AF_INET6.
+
+    Some CN data hosts (push2his.eastmoney.com etc.) resolve to an IPv6 address
+    that is advertised but not routable here, and urllib3 tries it first, which
+    turns every request into ``Errno 101 Network is unreachable`` — an
+    intermittent failure that depends purely on DNS ordering. Preferring IPv4 is
+    a deployment-level connectivity fix, not a data transformation, so it lives
+    in the adapter plumbing rather than in any clean_* function.
+    """
+
+    global _ipv4_done
+    if _ipv4_done:
+        return
+    import socket as _socket
+
+    original = _socket.getaddrinfo
+
+    def ipv4_first(*args, **kwargs):
+        try:
+            return sorted(original(*args, **kwargs), key=lambda item: 0 if item[0] == _socket.AF_INET else 1)
+        except Exception:
+            return original(*args, **kwargs)
+
+    _socket.getaddrinfo = ipv4_first
+    _ipv4_done = True
 
 
 def now_shanghai() -> str:

@@ -41,7 +41,9 @@ export function rollAgentToNextDay(agent: Agent, nextDay: TradingDay, priorClose
       ? 'normal'
       : previousStage === 'redemption' && (agent.state.redemptionPressure ?? 0) < 0.5
         ? 'normal'
-        : previousStage
+        : previousStage === 'stop_loss' || previousStage === 'liquidation'
+          ? 'normal'
+          : previousStage
   const summary = [
     `上一日已实现盈亏 ${(realized / 100).toFixed(0)} 元`,
     `阶段 ${agent.state.behaviorStage}`,

@@ -412,3 +412,20 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   }
   .data-table td::before { content: attr(data-label); color: var(--muted); font-size: var(--fs-xs); flex: 0 0 auto; }
 }
+
+/* ── P3-4 task modes: hide cards that don't belong to the active task view ── */
+[data-panel-mode='after'] [id='card-score'], [data-panel-mode='after'] [id='card-preopen'],
+[data-panel-mode='after'] [id='card-batch'], [data-panel-mode='after'] [id='card-audit'],
+[data-panel-mode='after'] [id='card-basket'], [data-panel-mode='after'] [id='card-social'] { display: none; }
+[data-panel-mode='pre'] [id='card-price'], [data-panel-mode='pre'] [id='card-flow'],
+[data-panel-mode='pre'] [id='card-score'], [data-panel-mode='pre'] [id='card-gap'],
+[data-panel-mode='pre'] [id='card-inject'], [data-panel-mode='pre'] [id='card-summary'],
+[data-panel-mode='pre'] [id='card-agents'] { display: none; }
+[data-panel-mode='review'] [id='card-inject'], [data-panel-mode='review'] [id='card-preopen'] { display: none; }
+
+/* ── DS-2 信念演进行 ─────────────────────────────────────────────── */
+.belief-row { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,.04); font-size: var(--fs-xs); flex-wrap: wrap; }
+.belief-tick { font-weight: 600; min-width: 52px; }
+.belief-realized { color: var(--muted); min-width: 76px; }
+.belief-band { flex: 1; min-width: 200px; }
+.belief-prob { font-weight: 600; }

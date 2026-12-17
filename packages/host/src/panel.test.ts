@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Checkpoint, EngineEvent, SnapshotBundle } from '@aby/contracts'
 import { makeFixtureBundle, writeSnapshot } from '@aby/data'
-import { PanelServer } from './panelServer.ts'
+import { LEAKAGE_FLAT_BAND, MIN_LEAKAGE_DAYS, buildBeliefCurve, leakageCaseFromBars, leakageTruth, summarizeLeakage } from '@aby/engine'
+import { PanelServer, STALE_SNAPSHOT_HOURS } from './panelServer.ts'
 import { SandboxRuntime } from './runtime.ts'
+import { SandboxScheduler } from './scheduler.ts'
 import { apply } from './index.ts'
 
 /** Runs are persisted per runId; without an explicit store the default is `<cwd>/.aby-runs`,
@@ -127,12 +129,27 @@ async function tokenFor(panel: PanelServer, origin: string): Promise<Record<stri
 }
 
 describe('host runtime and panel', () => {
+  it('keeps partial rolling simulations without returning them as five-session market truth', async () => {
+    const snapshotRoot = mkdtempSync(join(tmpdir(), 'aby-rolling-partial-'))
+    try {
+      const dates = ['2026-01-06', '2026-01-07']
+      for (const date of dates) writeSnapshot(join(snapshotRoot, date), makeFixtureBundle({ replayDate: date }))
+      const runtime = new SandboxRuntime({ snapshotRoot, runStorePath: nextStore(), agentCount: 8 })
+      const result = await runtime.runRolling5(42)
+      expect(result.dates).toEqual(dates)
+      expect(result.chains.map(chain => chain.dailyReturns.length)).toEqual([2, 2, 2])
+      expect(result.truth).toBeNull()
+    } finally {
+      rmSync(snapshotRoot, { recursive: true, force: true })
+    }
+  })
+
   it('runs, forks, and keeps baseline scoring separate', async () => {
     const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', defaultDate: '2026-01-06', agentCount: 30, seed: 42, runStorePath: nextStore() })
     const status = await runtime.startRun({ date: '2026-01-06' })
     expect(status.status).toBe('done')
     const state = runtime.getState(status.runId, 'baseline')
-    expect(state.agents).toHaveLength(30)
+    expect(state.agents).toHaveLength(37)
     expect(state.forecast?.seeds).toHaveLength(3)
     expect(state.missing.length).toBeGreaterThan(0)
     if ((state.social?.cascade ?? 0) > 0) {
@@ -158,6 +175,97 @@ describe('host runtime and panel', () => {
     expect(audit.eventLogHash).toMatch(/^[a-f0-9]{64}$/)
     expect(audit.llm.cacheDigest === '' || /^[a-f0-9]{64}$/.test(audit.llm.cacheDigest)).toBe(true)
     expect(runtime.getAudit(status.runId, injection.branch.branchId).branchId).toBe(injection.branch.branchId)
+  })
+
+  it('isolates frozen forecasts, review gaps, and belief curves across two counterfactuals', async () => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', agentCount: 8, forecastRoot: join(nextStore(), 'forecasts') })
+    const { runId, date } = await runtime.startRun({ date: '2026-01-06', seed: 17 })
+    const { branch: { branchId: bearish } } = await runtime.setSentiment(runId, { runId, atTick: 0, temperature: -100 })
+    const { branch: { branchId: bullish } } = await runtime.setSentiment(runId, { runId, atTick: 0, temperature: 100 })
+
+    const bearishForecast = runtime.getPreopenForecast(runId, bearish)
+    expect(runtime.forecastStore.first(date)).toBeUndefined()
+    expect(runtime.getReviewGap(runId, bullish).quantiles).toBeNull()
+    expect(runtime.getReviewGap(runId).quantiles).toBeNull()
+
+    const baselineForecast = runtime.getPreopenForecast(runId)
+    const bullishForecast = runtime.getPreopenForecast(runId, bullish)
+    for (const [branch, forecast] of [['baseline', baselineForecast], [bullish, bullishForecast], [bearish, bearishForecast]] as const) {
+      expect(runtime.getPreopenForecast(runId, branch)).toEqual(forecast)
+      expect(forecast.model.quantiles).toEqual(runtime.getState(runId, branch).forecast?.daily.quantiles)
+      expect(runtime.getReviewGap(runId, branch).quantiles).toEqual(forecast.model.quantiles)
+    }
+    expect(bearishForecast.model.quantiles).not.toEqual(bullishForecast.model.quantiles)
+    expect(runtime.forecastStore.first(date)?.payload).toEqual(baselineForecast)
+
+    const bearishCurve = runtime.getBeliefCurve(runId, bearish)
+    const baselineCurve = runtime.getBeliefCurve(runId)
+    const bullishCurve = runtime.getBeliefCurve(runId, bullish)
+    for (const [branch, curve] of [[bullish, bullishCurve], [bearish, bearishCurve], ['baseline', baselineCurve]] as const) {
+      expect(runtime.getBeliefCurve(runId, branch)).toEqual(curve)
+      const { last } = runtime.getState(runId, branch).market
+      const { priorClose } = runtime.getRun(runId).baseline
+      expect(curve.snapshots.at(-1)?.sessionSoFar.realized).toBeCloseTo(last / priorClose - 1, 8)
+    }
+    expect(bearishCurve.snapshots).not.toEqual(bullishCurve.snapshots)
+    expect(() => runtime.getPreopenForecast(runId, 'missing')).toThrow(/分支 .* 不存在/)
+    expect(() => runtime.getBeliefCurve(runId, 'missing')).toThrow(/分支 .* 不存在/)
+    expect(() => runtime.getReviewGap(runId, 'missing')).toThrow(/分支 .* 不存在/)
+  })
+
+  it('does not reuse a frozen counterfactual when its branch ID is recreated after restart', async () => {
+    const config = { snapshotRoot: 'data/snapshots', agentCount: 8, runStorePath: nextStore(), forecastRoot: join(nextStore(), 'forecasts') }
+    const first = new SandboxRuntime(config)
+    const { runId } = await first.startRun({ date: '2026-01-06', seed: 17 })
+    const { branch: { branchId } } = await first.setSentiment(runId, { runId, atTick: 0, temperature: -100 })
+    const priorForecast = first.getPreopenForecast(runId, branchId)
+    const priorCurve = first.getBeliefCurve(runId, branchId)
+
+    const restarted = new SandboxRuntime(config)
+    const { branch: { branchId: recreated } } = await restarted.setSentiment(runId, { runId, atTick: 0, temperature: 100 })
+    expect(recreated).toBe(branchId)
+    expect(restarted.getReviewGap(runId, recreated).quantiles).toBeNull()
+    const forecast = restarted.getPreopenForecast(runId, recreated)
+    expect(forecast.model.quantiles).not.toEqual(priorForecast.model.quantiles)
+    expect(forecast.model.quantiles).toEqual(restarted.getState(runId, recreated).forecast?.daily.quantiles)
+    expect(restarted.getBeliefCurve(runId, recreated).snapshots).not.toEqual(priorCurve.snapshots)
+    expect(first.getPreopenForecast(runId, branchId)).toEqual(priorForecast)
+    expect(first.getBeliefCurve(runId, branchId)).toEqual(priorCurve)
+  }, 30_000)
+
+  it.each([
+    { tickMinutes: 5 as const, totalTicks: 48, ticks: [0, 6, 12, 18, 24, 30, 36, 42, 47] },
+    { tickMinutes: 1 as const, totalTicks: 240, ticks: [0, 30, 60, 90, 120, 150, 180, 210, 239] },
+  ])('builds belief snapshots on the $tickMinutes-minute grid using the run seed', async ({ tickMinutes, totalTicks, ticks }) => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', agentCount: 8, forecastRoot: join(nextStore(), 'forecasts') })
+    const { runId } = await runtime.startRun({ date: '2026-01-06', tickMinutes, seed: 17 })
+    const { baseline, bundle } = runtime.getRun(runId)
+    const curve = runtime.getBeliefCurve(runId)
+    expect(curve.snapshots.map((item) => item.tick)).toEqual(ticks)
+    expect(curve.snapshots.at(-1)?.at).toBe('2026-01-06T15:00:00+08:00')
+    expect(curve.snapshots.at(-1)?.sessionSoFar.remaining.quantiles).toEqual({ p10: 0, p50: 0, p90: 0 })
+
+    // Compare Host's output to the real engine with independently chosen grid/seed.
+    const expected = buildBeliefCurve({
+      priorClose: baseline.priorClose,
+      checkpoints: baseline.checkpoints.map(({ tickIndex, asOf, priceHistory }) => ({ tickIndex, asOf, priceHistory: priceHistory ?? [] })),
+      totalTicks,
+      snapshotTicks: [ticks[1]!],
+      flatBand: bundle.manifest.flatBand ?? 0.002,
+      seed: 17,
+    })
+    expect(curve.snapshots[1]?.sessionSoFar.close.samples).toEqual(expected[0]?.sessionSoFar.close.samples)
+  }, 30_000)
+
+  it('distinguishes smoothed run votes from unestimated opening-scenario probabilities', async () => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', agentCount: 8, forecastRoot: join(nextStore(), 'forecasts') })
+    const { runId } = await runtime.startRun({ date: '2026-01-06' })
+    const forecast = runtime.getPreopenForecast(runId)
+    const { pUp, pDown, pFlat } = runtime.getState(runId).forecast!.daily
+    expect(forecast.model).toMatchObject({ pUp, pDown, pFlat })
+    expect(forecast.scenarios.map((item) => item.probability)).toEqual([pUp, pFlat, pDown])
+    expect(forecast.caveats.join(' ')).toMatch(/3 .*种子.*投票.*不.*开盘.*概率/)
+    expect(forecast.caveats.join(' ')).not.toContain('聚类')
   })
 
   it('rejects unauthorized panel requests and supports ticket exchange', async () => {
@@ -203,7 +311,7 @@ describe('host runtime and panel', () => {
       expect((await runsAfterRejections.json() as { data: unknown[] }).data).toHaveLength(1)
       const stateResponse = await fetch(`${origin}/api/runs/${run.data.runId}/state`, { headers })
       const state = await stateResponse.json() as { data: { agents: unknown[]; tick: number } }
-      expect(state.data.agents).toHaveLength(30)
+      expect(state.data.agents).toHaveLength(37)
       const html = await fetch(`${origin}/`)
       expect(html.status).toBe(200)
       expect(await html.text()).toContain('A 股博弈沙盘')
@@ -389,23 +497,166 @@ describe('host runtime and panel', () => {
     for (const cleanup of cleanups) cleanup()
   })
 
-  it('downgrades scoring to process reference after a significant leakage probe', async () => {
-    const runtime = new SandboxRuntime({
-      snapshotRoot: 'data/snapshots',
-      defaultDate: '2026-01-06',
-      runStorePath: nextStore(),
-      leakagePredict: async (_day, bundle) => {
+  /**
+   * T0.1 — the leakage probe block. The previous single test claimed to detect a
+   * clairvoyant predictor but built its oracle from `close/open >= 0` while the
+   * runtime derived the truth from `close/priorClose - 1 >= 0`; the two rulers
+   * disagree on 10 of the 20 real snapshots (opening-auction gap), so a genuinely
+   * clairvoyant probe scored 13/20 and the test was asserting a verdict the data
+   * never produced. It is now a real assertion, in two halves:
+   *   (a) a clairvoyant oracle gets flagged and the runtime still downgrades scoring;
+   *   (b) a deliberately non-clairvoyant predictor cannot be called `low-risk`.
+   */
+  describe('leakage probe verdicts', () => {
+    const dayList = (count: number) => Array.from({ length: count }, (_, index) => `2026-01-${String(index + 6).padStart(2, '0')}`)
+
+    /**
+     * A snapshot root whose realized sessions all move ±1% against the prior
+     * close, i.e. comfortably outside the 0.2% flat band. The real 20 newest
+     * snapshots contain 5 inside-band sessions, so after the engine-ruler fix a
+     * clairvoyant probe only gets ~15 scored days there — below the design floor.
+     * Pinning the alarm on a controlled root keeps the downgrade path covered
+     * without pretending the real set has the power it does not have.
+     */
+    function writeOutcomeRoot(dir: string, count: number): string[] {
+      const dates = dayList(count)
+      dates.forEach((date, index) => {
+        const bundle = makeFixtureBundle({ replayDate: date, baselineDay: '2026-01-05', seed: 100 + index })
+        delete (bundle.manifest as { fixture?: unknown }).fixture
+        bundle.manifest.sealed.scoringAllowed = true
+        const priorClose = bundle.baselineBars[bundle.baselineBars.length - 1]!.close
         const bars = bundle.sealedBars ?? []
-        return bars[bars.length - 1]!.close / bars[0]!.open - 1 >= 0 ? 'up' : 'down'
-      },
+        const last = bars[bars.length - 1]!
+        const close = priorClose * (index % 2 === 0 ? 1.01 : 0.99)
+        bars[bars.length - 1] = { ...last, close, high: Math.max(last.high, close), low: Math.min(last.low, close) }
+        bundle.sealedBars = bars
+        writeSnapshot(join(dir, date), bundle)
+      })
+      return dates
+    }
+
+    /** The engine's own ruler, expressed through the probe's public helper. */
+    const engineOracle = (bundle: SnapshotBundle): 'up' | 'down' => {
+      const bars = bundle.sealedBars ?? []
+      const last = bars[bars.length - 1]!
+      const priorClose = bundle.baselineBars[bundle.baselineBars.length - 1]?.close ?? bars[0]!.open
+      const truth = leakageTruth(last.close / priorClose - 1)
+      if (truth === undefined) throw new Error('no observable outcome')
+      // The probe must answer up/down; on an inside-band session (no directional
+      // truth) it answers the side of the raw move. The scored set drops the day.
+      return truth === 'flat' ? (last.close >= priorClose ? 'up' : 'down') : truth
+    }
+
+    it('flags a clairvoyant probe as leakage-risk and downgrades scoring to process reference', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'aby-leak-clairvoyant-'))
+      try {
+        writeOutcomeRoot(dir, 21)
+        const runtime = new SandboxRuntime({
+          snapshotRoot: dir,
+          defaultDate: '2026-01-06',
+          runStorePath: join(dir, 'runs'),
+          leakagePredict: async (_day, bundle) => engineOracle(bundle),
+        })
+        const probe = await runtime.leakageProbeAsync(20)
+        expect(probe.days).toBeGreaterThanOrEqual(MIN_LEAKAGE_DAYS)
+        expect(probe.hits).toBe(probe.days)
+        expect(probe.pValue).toBeLessThan(0.05)
+        expect(probe.conclusion).toBe('leakage-risk')
+
+        const status = await runtime.startRun({ date: '2026-01-06' })
+        const view = runtime.getScore(status.runId)
+        expect(view.score.scored).toBe(false)
+        expect(view.score.blockedReason).toBe('leakage_risk')
+        expect(view.caveats[0]).toContain('泄漏风险')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
     })
-    const probe = await runtime.leakageProbeAsync(20)
-    expect(probe.conclusion).toBe('leakage-risk')
-    const status = await runtime.startRun({ date: '2026-01-06' })
-    const view = runtime.getScore(status.runId)
-    expect(view.score.scored).toBe(false)
-    expect(view.score.blockedReason).toBe('leakage_risk')
-    expect(view.caveats[0]).toContain('泄漏风险')
+
+    it('never calls a non-clairvoyant predictor low-risk at n=20, and keeps scoring live', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'aby-leak-guesser-'))
+      try {
+        writeOutcomeRoot(dir, 21)
+        const runtime = new SandboxRuntime({
+          snapshotRoot: dir,
+          defaultDate: '2026-01-06',
+          runStorePath: join(dir, 'runs'),
+          // Systematically wrong: the opposite of the engine's ruler.
+          leakagePredict: async (_day, bundle) => (engineOracle(bundle) === 'up' ? 'down' : 'up'),
+        })
+        const probe = await runtime.leakageProbeAsync(20)
+        expect(probe.days).toBe(MIN_LEAKAGE_DAYS)
+        expect(probe.hits).toBe(0)
+        expect(probe.conclusion).toBe('insufficient-evidence')
+        expect(probe.conclusion).not.toBe('low-risk')
+        expect(probe.minimumDetectableHitRate).toBe(0.75)
+
+        const status = await runtime.startRun({ date: '2026-01-06' })
+        const view = runtime.getScore(status.runId)
+        expect(view.score.scored).toBe(true)
+        expect(view.caveats.join('\n')).not.toContain('泄漏风险')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('classifies the real snapshots with the engine ruler, excluding inside-band sessions', () => {
+      const root = 'data/snapshots'
+      const dates = readdirSync(root).filter((name) => /^\d{4}-\d{2}-\d{2}$/.test(name)).sort().slice(-20)
+      expect(dates).toHaveLength(20)
+      const readJsonl = <T>(path: string): T[] =>
+        readFileSync(path, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as T)
+      const rows = dates.map((date) => {
+        const sealed = readJsonl<{ close: number; open: number }>(join(root, date, 'sealed', 'outcome_bars_5m.jsonl'))
+        const baseline = readJsonl<{ close: number }>(join(root, date, 'baseline', 'bars_5m.jsonl'))
+        const priorClose = baseline[baseline.length - 1]?.close ?? sealed[0]!.open
+        const last = sealed[sealed.length - 1]!
+        const truth = leakageTruth(last.close / priorClose - 1)!
+        // A clairvoyant probe knows the engine's class; it can only answer up/down.
+        const guess: 'up' | 'down' = truth === 'down' ? 'down' : 'up'
+        const caseItem = leakageCaseFromBars({ date, sealedBars: sealed, priorClose, guess })!
+        // What the retired ruler would have called the same session.
+        const openClass: 'up' | 'down' = last.close / last.open - 1 >= 0 ? 'up' : 'down'
+        return { caseItem, openClass }
+      })
+      const cases = rows.map((row) => row.caseItem)
+      const scoredRows = rows.filter((row) => row.caseItem.truth !== 'flat')
+      const flat = cases.length - scoredRows.length
+      expect(flat).toBeGreaterThan(0)
+      // The two rulers really do disagree on this data — which is why a
+      // close/open oracle looked broken while the engine ruler is exact.
+      const disagreements = scoredRows.filter((row) => row.caseItem.truth !== row.openClass)
+      expect(disagreements.length).toBeGreaterThan(0)
+      const engineHits = scoredRows.filter((row) => row.caseItem.guess === row.caseItem.truth).length
+      const openRulerHits = scoredRows.filter((row) => row.caseItem.guess === row.openClass).length
+      expect(engineHits).toBe(scoredRows.length)
+      expect(openRulerHits).toBeLessThan(engineHits)
+
+      const result = summarizeLeakage(cases)
+      expect(result.days).toBe(20 - flat)
+      expect(result.excludedFlatDays).toBe(flat)
+      expect(result.hitRate).toBe(1)
+      // The real set is smaller than the design floor once inside-band sessions are
+      // excluded, so the only defensible verdict here is no verdict at all.
+      expect(result.days).toBeLessThan(MIN_LEAKAGE_DAYS)
+      expect(result.conclusion).toBe('insufficient-evidence')
+      expect(result.conclusion).not.toBe('low-risk')
+      expect(LEAKAGE_FLAT_BAND).toBe(0.002)
+    })
+
+    it('keeps the real 20-snapshot probe at insufficient-evidence for a non-clairvoyant predictor', async () => {
+      const runtime = new SandboxRuntime({
+        snapshotRoot: 'data/snapshots',
+        defaultDate: '2026-01-06',
+        runStorePath: nextStore(),
+        // Deliberately non-clairvoyant: always the same side, so it cannot leak.
+        leakagePredict: async () => 'up',
+      })
+      const probe = await runtime.leakageProbeAsync(20)
+      expect(probe.conclusion).toBe('insufficient-evidence')
+      expect(probe.conclusion).not.toBe('low-risk')
+      expect(probe.hits).toBeLessThan(probe.days)
+    })
   })
 
   it('persists run artifacts and resumes from the latest checkpoint with identical hashes', async () => {
@@ -540,6 +791,7 @@ describe('host runtime and panel', () => {
     const caveats = runtime.getScore(status.runId).caveats
     expect(caveats).toContain('合成夹具：评分流程仅用于演示，不计入准确率')
     expect(caveats).not.toContain('该快照未启用真值评分，仅供过程参考')
+    expect(caveats).toContain('方向概率来自模拟种子的收盘方向投票；路径分位数来自模拟路径重采样，不是独立交易日')
   })
 
   it('labels real-style snapshots without truth as not scored, not synthetic', async () => {
@@ -548,6 +800,27 @@ describe('host runtime and panel', () => {
     })
     expect(caveats).toContain('该快照未启用真值评分，仅供过程参考')
     expect(caveats).not.toContain('合成夹具：评分流程仅用于演示，不计入准确率')
+  })
+
+  it('does not construct a history baseline from archive rows without a verified trading calendar', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aby-history-gate-'))
+    try {
+      const bundle = makeFixtureBundle({ replayDate: '2026-01-06', baselineDay: '2026-01-05' })
+      delete bundle.manifest.fixture
+      const daily = bundle.baselineDaily[0]!
+      bundle.baselineDaily = [
+        { ...daily, sourceMark: 'real', tradeDate: '2025-12-31', availableAt: '2025-12-31T15:30:00+08:00', close: 3.8 },
+        { ...daily, sourceMark: 'real', availableAt: '2026-01-05T15:30:00+08:00', close: 4.1 },
+      ]
+      writeSnapshot(join(dir, bundle.manifest.replayDate), bundle)
+      const runtime = new SandboxRuntime({ snapshotRoot: dir, runStorePath: nextStore() })
+      const status = await runtime.startRun({ date: bundle.manifest.replayDate })
+      const history = runtime.getScore(status.runId).score.history
+      expect(history?.n).toBe(0)
+      expect(history?.degraded).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('adds no synthetic or missing-truth caveat when a non-fixture snapshot is scoring enabled', async () => {
@@ -559,6 +832,30 @@ describe('host runtime and panel', () => {
     expect(caveats).not.toContain('该快照未启用真值评分，仅供过程参考')
   })
 })
+
+it('keeps fixture and unauthorized truth out of real batch aggregates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aby-batch-gate-'))
+  try {
+    const fixture = makeFixtureBundle({ replayDate: '2026-01-06', baselineDay: '2026-01-05', seed: 42 })
+    fixture.manifest.sealed.scoringAllowed = true
+    writeSnapshot(join(dir, '2026-01-06'), fixture)
+    const blocked = makeFixtureBundle({ replayDate: '2026-01-07', baselineDay: '2026-01-06', seed: 42 })
+    delete blocked.manifest.fixture
+    blocked.manifest.sealed.scoringAllowed = false
+    writeSnapshot(join(dir, '2026-01-07'), blocked)
+    const runtime = new SandboxRuntime({ snapshotRoot: dir, runStorePath: nextStore() })
+    const batch = await runtime.runBatch({ days: 2 })
+    expect(batch.snapshotCount).toBe(2)
+    expect(batch.days.map(day => [day.scored, day.realizedReturn, day.brier])).toEqual([
+      [false, null, null], [false, null, null],
+    ])
+    expect(batch.aggregate.scoredDays).toBe(0)
+    expect(batch.aggregate.meanBrier).toBeNull()
+    expect(batch.fiveDay).toBeUndefined()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 30_000)
 
 async function scoreWithBundle(mutate: (bundle: SnapshotBundle) => void): Promise<string[]> {
   const dir = mkdtempSync(join(tmpdir(), 'aby-caveat-'))
@@ -635,3 +932,87 @@ function httpGet(url: string, headers: Record<string, string> = {}): Promise<{ s
     req.end()
   })
 }
+
+/**
+ * T0.5: `/api/health` used to answer `{ok:true}` no matter what — zero scheduler jobs and
+ * months-stale data still read green. These tests pin the honest contract: `ok` follows real
+ * staleness/wiring and every failing condition is named in `reasons`.
+ */
+describe('/api/health honest reporting', () => {
+  it('reports ok:false with non-empty reasons for the dead state (no jobs + stale data)', async () => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', defaultDate: '2026-01-06', agentCount: 30, runStorePath: nextStore() })
+    // A real scheduler with zero jobs — the loop is wired but has nothing to run.
+    const scheduler = new SandboxScheduler(runtime, join(nextStore(), 'scheduler.json'))
+    // Freeze the clock far past the newest snapshot's session close so staleness is deterministic.
+    const now = new Date('2026-12-20T00:00:00+08:00')
+    const panel = new PanelServer(runtime, { staticDir: 'packages/web/dist', scheduler, now: () => now })
+    const { origin } = await panel.start()
+    try {
+      const health = await fetch(`${origin}/api/health`)
+      expect(health.status).toBe(200)
+      const body = await health.json() as {
+        ok: boolean
+        reasons: string[]
+        activeRuns: number
+        schedulerJobCount: number
+        lastSnapshotDate: string | null
+        lastSnapshotAgeHours: number | null
+        lastCycleAt: string | null
+        lastRunStatus: string | null
+        thresholds: { staleSnapshotHours: number }
+      }
+      expect(body.ok).toBe(false)
+      expect(body.reasons.length).toBeGreaterThan(0)
+      expect(body.reasons).toContain('no-scheduled-jobs')
+      expect(body.reasons.some((reason) => reason.startsWith('snapshot-stale'))).toBe(true)
+      expect(body.schedulerJobCount).toBe(0)
+      expect(body.lastSnapshotDate).not.toBeNull()
+      expect(body.lastSnapshotAgeHours).not.toBeNull()
+      expect(body.lastSnapshotAgeHours!).toBeGreaterThan(STALE_SNAPSHOT_HOURS)
+      expect(body.thresholds.staleSnapshotHours).toBe(STALE_SNAPSHOT_HOURS)
+      // Legacy field is preserved so existing callers do not break.
+      expect(typeof body.activeRuns).toBe('number')
+    } finally {
+      await panel.close()
+    }
+  })
+
+  it('reports ok:true with empty reasons when a job exists and data is fresh', async () => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', defaultDate: '2026-01-06', agentCount: 30, runStorePath: nextStore() })
+    const scheduler = new SandboxScheduler(runtime, join(nextStore(), 'scheduler.json'))
+    scheduler.create({ at: '15:05', date: '2026-01-06' })
+    // Newest snapshot close + 6h: fresh relative to the 72h threshold.
+    const lastDate = [...runtime.listSnapshotDates()].sort().at(-1)!
+    const fresh = new Date(Date.parse(`${lastDate}T15:00:00+08:00`) + 6 * 3_600_000)
+    const panel = new PanelServer(runtime, { staticDir: 'packages/web/dist', scheduler, now: () => fresh })
+    const { origin } = await panel.start()
+    try {
+      const body = await (await fetch(`${origin}/api/health`)).json() as { ok: boolean; reasons: string[]; schedulerJobCount: number; lastSnapshotAgeHours: number | null }
+      expect(body.schedulerJobCount).toBe(1)
+      expect(body.lastSnapshotAgeHours).toBeLessThanOrEqual(STALE_SNAPSHOT_HOURS)
+      expect(body.reasons).toEqual([])
+      expect(body.ok).toBe(true)
+    } finally {
+      await panel.close()
+    }
+  })
+})
+
+/**
+ * T0.3: `processDistorted` in the review-gap attribution was `result.processMetrics ? true : false`
+ * — a ternary on an always-truthy object, so the panel permanently claimed "process distorted".
+ * It now forwards the engine's own verdict. We drive a real run and assert the attribution matches
+ * the engine score (and is false on a clean fixture) instead of trusting the panel to recompute.
+ */
+describe('process distortion attribution honesty', () => {
+  it('forwards the engine verdict instead of always-true', async () => {
+    const runtime = new SandboxRuntime({ snapshotRoot: 'data/snapshots', defaultDate: '2026-01-06', agentCount: 30, seed: 42, runStorePath: nextStore() })
+    const status = await runtime.startRun({ date: '2026-01-06' })
+    const score = runtime.getScore(status.runId, 'baseline').score
+    const attribution = runtime.getReviewGap(status.runId, 'baseline').attribution
+    expect(attribution.processDistorted).toBe(score.processDistorted === true)
+    // The clean fixture is not distorted; the old always-true bug would fail this.
+    expect(score.processDistorted).toBe(false)
+    expect(attribution.processDistorted).toBe(false)
+  })
+})

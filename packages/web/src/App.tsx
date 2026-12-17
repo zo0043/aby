@@ -13,7 +13,10 @@ import type {
   ScoreView,
   SeriesPoint,
   StateView,
+  StructuralParameters,
 } from '@aby/contracts'
+import type { IntentView, FlowSeriesPoint, FactorLaneView, PreopenForecastView, ReviewGapView } from './api'
+import { modeFromQuery, isCardVisible, isCardPrimary, type PanelMode } from './lib/modes.ts'
 import { api, bootstrap, hasToken, isExpiredSession, PanelApiError, sessionHeaders } from './api.ts'
 import { useSse, type SseFrame } from './hooks/useSse.ts'
 import {
@@ -131,9 +134,24 @@ const PROCESS_METRICS: Array<{ key: keyof ProcessMetrics; label: string; title: 
   { key: 'forcedLiquidationCount', label: '强平', title: '触发两融强制平仓的 Agent 次数' },
 ]
 
+/**
+ * Readable labels for `Score.baselines`. The engine emits `empiricalFreq` (the zero-information
+ * opponent that outputs the empirical label frequencies of as-of-safe history); rendering the raw
+ * token would leak an internal identifier into the UI.
+ */
+const BASELINE_LABEL: Record<string, string> = {
+  random: '随机基线',
+  hist_freq: '历史频率',
+  persistence: '昨日延续',
+  empiricalFreq: '经验频率·零信息对手',
+}
+
+const DAILY_PROBABILITY_ERROR_TITLE = '逐日 ECE 是上涨概率的绝对误差 |pUp−y|；其样本均值不是池化的分桶校准误差，也不是方向命中率。'
+
 export function App() {
   const query = useMemo(() => new URLSearchParams(location.search), [])
   const full = query.get('view') === 'full'
+  const [panelMode, setPanelMode] = useState<PanelMode>(() => modeFromQuery(location.search))
   const [config, setConfig] = useState<ConfigView>()
   const [date, setDate] = useState('2026-01-06')
   const [runId, setRunId] = useState(query.get('run') ?? '')
@@ -164,8 +182,17 @@ export function App() {
   const [injectAudience, setInjectAudience] = useState<'all' | 'retail' | 'institution' | 'northbound'>('all')
   const [injectTick, setInjectTick] = useState('14:05')
   const [temperature, setTemperature] = useState(0)
+  const [structuralParam, setStructuralParam] = useState<keyof StructuralParameters>('impactCoefficient')
+  const [structuralValue, setStructuralValue] = useState(1.5)
   const [socialGraph, setSocialGraph] = useState(true)
   const [runs, setRuns] = useState<RunStatus[]>([])
+  const [intent, setIntent] = useState<IntentView>()
+  const [preopen, setPreopen] = useState<PreopenForecastView>()
+  const [reviewGap, setReviewGap] = useState<ReviewGapView>()
+  const [impact, setImpact] = useState<{ date: string; coefficient: number; estimate: { lambda: number; intercept: number; r2: number; bars: number; volumePriceCorr: number; method: string } | null; default: number }>()
+  const [beliefCurve, setBeliefCurve] = useState<{ runId: string; date: string; frozenAt: string; snapshots: Array<{ tick: number; at: string; sessionSoFar: { realized: number; remaining: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number }; close: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number } }; provenance: 'model-internal-trajectory' }> }>()
+  const [factorLanes, setFactorLanes] = useState<FactorLaneView>()
+  const [flowSeries, setFlowSeries] = useState<FlowSeriesPoint[]>()
   const [currentStatus, setCurrentStatus] = useState<RunStatus>()
   const [contagion, setContagion] = useState<ContagionCompareView>()
   const [contagionBusy, setContagionBusy] = useState(false)
@@ -185,13 +212,17 @@ export function App() {
       await bootstrap()
       const cfg = await api.config()
       setConfig(cfg)
+      void api.impact().then(setImpact).catch(() => undefined)
       const nextRuns = await api.runs()
       setRuns(nextRuns)
       const runFromQuery = new URLSearchParams(location.search).get('run')
-      const targetId = runFromQuery ?? nextRuns[nextRuns.length - 1]?.runId
+      // 打开面板即看到完整图表：优先选最新「已完成」的 run；运行中的 run 只在
+      // 进度条里呈现，不作为默认选中（running 时 /state 不可读，选中只会得到空卡片）。
+      const lastDone = [...nextRuns].reverse().find((run) => run.status === 'done')
+      const targetId = runFromQuery ?? lastDone?.runId ?? nextRuns[nextRuns.length - 1]?.runId
       if (targetId) setRunId(targetId)
       setCurrentStatus(nextRuns.find((run) => run.runId === (targetId ?? '')))
-      setDate(nextRuns[nextRuns.length - 1]?.date ?? cfg.dates[cfg.dates.length - 1] ?? '2026-01-06')
+      setDate(lastDone?.date ?? nextRuns[nextRuns.length - 1]?.date ?? cfg.dates[cfg.dates.length - 1] ?? '2026-01-06')
       setAuthExpired(false)
     } catch (caught) {
       if (isExpiredSession(caught)) setAuthExpired(true)
@@ -226,12 +257,23 @@ export function App() {
       ])
       const nextReview = await settle(api.review(runId, branchId))
       const nextAudit = await settle(api.audit(runId, branchId))
+      const nextIntent = await settle(api.intent(runId, branchId))
+      const nextFlowSeries = await settle(api.flowSeries(runId, branchId))
+      const nextPreopen = await settle(api.preopen(runId))
+      const nextGap = await settle(api.reviewGap(runId, branchId))
+      const nextBelief = await settle(api.beliefCurve(runId, branchId))
+      const nextFactorLanes = await settle(api.factorLanes(runId, branchId))
       setState(nextState)
       setSeries(nextSeries)
       if (nextDecisions) setDecisions(nextDecisions)
       if (nextScore) setScore(nextScore)
       if (nextReview) setReview(nextReview)
-      if (nextAudit) setAudit(nextAudit)
+      if (nextIntent) setIntent(nextIntent)
+      if (nextFlowSeries) setFlowSeries(nextFlowSeries)
+      if (nextPreopen) setPreopen(nextPreopen)
+      if (nextGap) setReviewGap(nextGap)
+      if (nextBelief) setBeliefCurve(nextBelief)
+      if (nextFactorLanes) setFactorLanes(nextFactorLanes)
       versionRef.current = stateVersion(nextState)
       setAuthExpired(false)
     } catch (caught) {
@@ -312,7 +354,11 @@ export function App() {
     const event = frame.data
     if (event.type === 'error') {
       const payload = event.payload as { code?: string; message?: string } | undefined
-      if (payload?.code !== 'sandbox/panel-closed') setError(`实时流：${payload?.message ?? '未知错误'}`)
+      // 运行中的 run 在 /state 侧不可读（run-not-found 属预期）：进度条已呈现状态，
+      // 不再弹红条；只有真正的面板关闭错误之外的错误才提示。
+      if (payload?.code === 'sandbox/panel-closed') return
+      if (/run .* 不存在|not-found/i.test(payload?.message ?? '')) return
+      setError(`实时流：${payload?.message ?? '未知错误'}`)
       return
     }
     if (event.type !== 'state') return
@@ -327,8 +373,9 @@ export function App() {
   }, [runId, branchId, tick, refresh])
 
   const sse = useSse({
-    url: runId ? api.eventsUrl(runId, branchId) : null,
-    enabled: Boolean(runId) && !authExpired,
+    // 运行中的 run 在 /state 侧不可读，SSE 只会报错——等 done 后再开流（轮询已覆盖进度）。
+    url: runId && currentStatus?.status !== 'running' ? api.eventsUrl(runId, branchId) : null,
+    enabled: Boolean(runId) && !authExpired && currentStatus?.status !== 'running',
     headers: sessionHeaders,
     onEvent: onSseFrame,
     onUnauthorized: () => setAuthExpired(true),
@@ -554,6 +601,24 @@ export function App() {
     }
   }
 
+  async function onStructural() {
+    if (!runId) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api.parameters(runId, { runId, atTick: injectTick, parameter: structuralParam, value: structuralValue })
+      setBranchId(result.branch.branchId)
+      setTick(undefined)
+      setDecisionFilter(undefined)
+      setNotice(`${result.branch.label} 已创建；基线保留，分支不计分。`)
+    } catch (caught) {
+      if (isExpiredSession(caught)) setAuthExpired(true)
+      else setError(messageOf(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function onDeleteBranch(id: string) {
     if (!runId) return
     setBusy(true)
@@ -728,7 +793,16 @@ export function App() {
       {!runId ? (
         <TodayCard date={date} readiness={config?.readiness} onRun={onRun} busy={busy} />
       ) : (
-        <div className="workspace">
+        <>
+          <div style={{ display: 'flex', gap: 6, padding: '6px 0' }} data-mode-switcher="">
+            {(['after', 'pre', 'review'] as const).map((m) => (
+              <button key={m} className={`ghost ${panelMode === m ? 'primary' : ''}`} onClick={() => { setPanelMode(m); const params = new URLSearchParams(location.search); params.set('mode', m); history.replaceState({}, '', `${location.pathname}?${params.toString()}`) }}>
+                {m === 'after' ? '盘后推演' : m === 'pre' ? '盘前预测' : '复盘'}
+              </button>
+            ))}
+            <button className={`ghost ${panelMode === 'all' ? 'primary' : ''}`} onClick={() => { setPanelMode('all'); const params = new URLSearchParams(location.search); params.delete('mode'); history.replaceState({}, '', `${location.pathname}${params.toString() ? '?' + params.toString() : ''}`) }}>全部</button>
+          </div>
+          <div className="workspace" data-panel-mode={panelMode}>
           <aside className="column left">
             <BranchPanel
               state={state}
@@ -748,15 +822,21 @@ export function App() {
               <BranchCompareCard state={state} series={series} baseline={baseline} score={score} />
             )}
             <TimelinePanel state={state} series={series} tick={tick} onTick={setTick} />
-            <ReadinessPanel readiness={state?.readiness} missing={state?.missing} />
+            <ReadinessPanel readiness={state?.readiness} missing={state?.missing} impact={impact} />
             <AgentPanel state={state} />
           </aside>
 
           <main className="column center">
             <PriceChart series={series} market={state?.market} />
             <FlowPanel state={state} />
+            <IntentCard intent={intent} flowSeries={flowSeries} />
+            <FactorLaneCard view={factorLanes} />
+            <BasisCard basis={state?.basis} futures={state?.futures} />
+            <PreopenCard forecast={preopen} />
             <CloseSummaryCard items={summary} onFilter={focusDecisions} />
             <ReviewCard review={review} />
+            <ReviewGapBoard gap={reviewGap} />
+            <BeliefCurveCard curve={beliefCurve} />
             <SentimentChart series={series} />
             <DecisionStream
               decisions={decisions}
@@ -779,8 +859,13 @@ export function App() {
               setAudience={setInjectAudience}
               temperature={temperature}
               setTemperature={setTemperature}
+              structuralParam={structuralParam}
+              setStructuralParam={setStructuralParam}
+              structuralValue={structuralValue}
+              setStructuralValue={setStructuralValue}
               onInject={onInject}
               onSentiment={onSentiment}
+              onStructural={onStructural}
               series={series}
               branchCount={state?.branches.length ?? 1}
               busy={busy}
@@ -789,7 +874,7 @@ export function App() {
             <SocialCard state={state} series={series} full={full} />
             <BasketCard state={state} />
             <ScoreCard score={score} />
-            <AuditCard audit={audit} />
+            <AuditCard audit={audit} structural={state?.structural} />
             <BatchCard
               view={batch}
               busy={batchBusy}
@@ -803,6 +888,7 @@ export function App() {
             <NewsPanel state={state} />
           </aside>
         </div>
+        </>
       )}
     </div>
   )
@@ -1073,7 +1159,7 @@ function SocialCard({ state, series, full }: { state?: StateView; series: Series
   )
 }
 
-function BatchCard(props: {
+export function BatchCard(props: {
   view?: BatchView
   busy: boolean
   error: string
@@ -1113,21 +1199,24 @@ function BatchCard(props: {
             <div><span>计分日</span><b>{view.aggregate.scoredDays}</b></div>
             <div><span>命中率</span><b>{formatOptionalPct(view.aggregate.hitRate)}</b></div>
             <div><span>平均 Brier</span><b>{formatOptionalFixed(view.aggregate.meanBrier)}</b></div>
-            <div><span>平均 ECE</span><b>{formatOptionalFixed(view.aggregate.meanEce)}</b></div>
-            <div><span>池化 ECE</span><b>{formatOptionalFixed(view.aggregate.pooledEce)}</b></div>
+            <div title={DAILY_PROBABILITY_ERROR_TITLE}><span>上涨概率平均绝对误差</span><b>{formatOptionalFixed(view.aggregate.meanEce)}</b></div>
+            <div title="按桶样本加权；同样受 3 种子投票离散化影响，仅作管线自检，不代表校准能力。"><span>池化 ECE</span><b>{formatOptionalFixed(view.aggregate.pooledEce)}</b></div>
           </div>
           <div className="muted small">
             切分：{formatBatchSplit(view.aggregate.bySplit)} · 快照 {view.snapshotCount} · 用时 {(view.elapsedMs / 1000).toFixed(2)}s
           </div>
           {view.fiveDay && (
-            <div className="five-day">
-              <span>5 日累计</span>
-              <b>P10 {formatPct(view.fiveDay.p10)}</b>
-              <b>P50 {formatPct(view.fiveDay.p50)}</b>
-              <b>P90 {formatPct(view.fiveDay.p90)}</b>
-              {view.fiveDay.truth !== undefined && <b>真值 {formatPct(view.fiveDay.truth)}</b>}
-              <span className="muted">样本 {view.fiveDay.samples.length}</span>
-            </div>
+            <>
+              <div className="five-day">
+                <span>5 日累计 · 历史对照窗口</span>
+                <b>P10 {formatPct(view.fiveDay.p10)}</b>
+                <b>P50 {formatPct(view.fiveDay.p50)}</b>
+                <b>P90 {formatPct(view.fiveDay.p90)}</b>
+                {view.fiveDay.truth != null && <b>最近完整窗口 {formatPct(view.fiveDay.truth)}</b>}
+                <span className="muted">窗口数 {view.fiveDay.samples.length}</span>
+              </div>
+              <div className="muted small">来自回放快照的结果窗口，可能重叠或含夹具；不是预测区间，也不是滚动沙盘的模拟链样本范围。</div>
+            </>
           )}
           <details className="batch-details">
             <summary>逐日明细（{view.days.length} 日）</summary>
@@ -1246,7 +1335,7 @@ function TimelinePanel({ state, series, tick, onTick }: { state?: StateView; ser
   )
 }
 
-function ReadinessPanel({ readiness, missing }: { readiness?: ReadinessReport; missing?: string[] }) {
+function ReadinessPanel({ readiness, missing, impact }: { readiness?: ReadinessReport; missing?: string[]; impact?: { date: string; coefficient: number; estimate: { lambda: number; intercept: number; r2: number; bars: number; volumePriceCorr: number; method: string } | null; default: number } }) {
   const entries = Object.entries(readiness ?? {})
   return (
     <section className="card" id="card-readiness">
@@ -1263,6 +1352,17 @@ function ReadinessPanel({ readiness, missing }: { readiness?: ReadinessReport; m
       </div>
       {missing && missing.length > 0 && (
         <div className="warn-text">缺失/降级：{missing.map((key) => READINESS_LABEL[key] ?? key).join('、')}。这些通道不会被填成 0，Agent 会按「读不到」处理。</div>
+      )}
+      {impact && (
+        <div className="readiness-row" data-impact-row="">
+          <span className="dot ready" aria-hidden="true" />
+          <span>冲击系数（价格形成）</span>
+          <b>{impact.coefficient.toFixed(2)}</b>
+          <span className="provenance {impact.estimate ? 'real' : 'proxy'}">{impact.estimate ? '测量' : '假设'}</span>
+        </div>
+      )}
+      {impact?.estimate && (
+        <div className="muted small">由 {impact.estimate.bars} 根 5m bars 标定（volume-proxy OLS）：λ={impact.estimate.lambda.toFixed(6)}、基准变动={impact.estimate.intercept.toFixed(6)}、R²={impact.estimate.r2.toFixed(3)}、量价相关={impact.estimate.volumePriceCorr.toFixed(3)}。无信号时回落假设值 {impact.default}。</div>
       )}
       <div className="muted small">来源：<b>真实</b>=公开源抓取；<b>派生</b>=规则算出（如词表情感分、持仓代理）；<b>模拟</b>=夹具或合成。降级时先跑侧车刷新，再看是否本来就无公开数据。</div>
     </section>
@@ -1399,6 +1499,255 @@ function SentimentChart({ series }: { series: SeriesPoint[] }) {
   )
 }
 
+
+/** P2-1：盘后意图反演——6 种博弈形态 + 四层资金「真实 vs 沙盘」方向对照。 */
+/** DS-8 S1：风格因子车道——单 ETF 账户的横截面分解，不是额外可交易标的。 */
+function FactorLaneCard({ view }: { view?: FactorLaneView }) {
+  if (!view) return <section className="card" id="card-factor-lanes"><h3>风格因子车道</h3><div className="muted">运行完成后生成。</div></section>
+  const latest = view.points.at(-1)
+  const labels: Record<string, string> = { large_value: '大盘价值', large_growth: '大盘成长', mid_small: '中小盘', residual: '残差' }
+  return (
+    <section className="card" id="card-factor-lanes" data-factor-lanes="">
+      <div className="card-head"><h3>风格因子车道</h3><span className="chip">{view.sourceMark === 'real' ? '真实指数校准' : '模拟校准'}</span></div>
+      <div className="muted small">单 ETF 账户的横截面分解；车道不是额外可交易标的。残差车道用于使 exposure 加权收益回到 ETF 收益。</div>
+      {latest && (
+        <table style={{ width: '100%', fontSize: 'var(--fs-xs)', borderCollapse: 'collapse' }}>
+          <thead><tr><th style={{ textAlign: 'left' }}>车道</th><th>暴露</th><th>累计净流</th><th>当日收益</th><th>校准</th></tr></thead>
+          <tbody>
+            {latest.lanes.map((lane) => (
+              <tr key={lane.laneId}>
+                <td>{labels[lane.laneId]}</td>
+                <td style={{ textAlign: 'right' }}>{(lane.exposure * 100).toFixed(1)}%</td>
+                <td style={{ textAlign: 'right' }}>{(lane.flowCents / 1e10).toFixed(2)} 亿</td>
+                <td style={{ textAlign: 'right' }}>{(lane.returnToday * 100).toFixed(2)}%</td>
+                <td style={{ textAlign: 'right' }}>{lane.calibration.sourceMark === 'real' ? `β=${lane.calibration.beta.toFixed(2)}` : '假设'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {latest && <div className="muted small">tick {latest.tick} · ETF 累计 {(latest.etfReturn * 100).toFixed(2)}% · 暴露合计 {(latest.lanes.reduce((sum, lane) => sum + lane.exposure, 0) * 100).toFixed(1)}%</div>}
+    </section>
+  )
+}
+
+/** DS-8 S2：合成期货参考盘——基差是模型假设，不是真实 IF 行情。 */
+function BasisCard({ basis, futures }: { basis?: import('@aby/contracts').BasisState; futures?: import('@aby/contracts').MarketTick }) {
+  return (
+    <section className="card" id="card-basis" data-basis-card="">
+      <div className="card-head"><h3>合成期货基差</h3><span className="chip">{basis?.sourceMark === 'real' ? '真实校准' : '模型假设'}</span></div>
+      {basis && futures ? (
+        <>
+          <div className="muted small">IF 参考价 {futures.last.toFixed(2)} · 现货×1000 {futures.iopv?.toFixed(2)} · 基差 {(basis.basis * 10_000).toFixed(1)} bp</div>
+          <div className="muted small">均值回归 κ={basis.meanReversion.toFixed(3)} / 5m · 波动 σ={basis.vol.toFixed(4)} · 无套利带 ±100bp</div>
+          <div className="muted small">当前仅作价格发现与套利信号参考，尚无真实 IF 行情或双腿持仓。</div>
+        </>
+      ) : <div className="muted">运行完成后生成。</div>}
+    </section>
+  )
+}
+
+function IntentCard({ intent, flowSeries }: { intent?: IntentView; flowSeries?: FlowSeriesPoint[] }) {
+  if (!intent) return <section className="card" id="card-intent"><h3>意图反演</h3><div className="muted">运行完成后生成。</div></section>
+  const directionOf = (value: number | null | undefined) => (value === null || value === undefined ? '—' : value > 0 ? '流入' : value < 0 ? '流出' : '持平')
+  const yi = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${(v / 1e8).toFixed(2)} 亿`)
+  const agreements = intent.layers.filter((layer) => layer.agreement !== null)
+  const agreed = agreements.filter((layer) => layer.agreement).length
+  return (
+    <section className="card" id="card-intent" data-intent-card="">
+      <div className="card-head">
+        <h3>盘后意图反演</h3>
+        <span className="chip" title="可推断=数据直接支撑；假设=模型推断">模拟 · 推断</span>
+      </div>
+      {intent.patterns.length === 0 && <div className="muted">当日资金流形态不典型，未匹配到已定义的博弈形态。</div>}
+      {intent.patterns.map((pattern) => (
+        <div key={pattern.name} data-pattern={pattern.name} style={{ marginBottom: 8 }}>
+          <div>
+            <strong>{pattern.name}</strong>
+            <span className="chip" style={{ marginLeft: 8 }}>{pattern.grade === 'inferable' ? '可推断' : '假设'}</span>
+            <span className="muted" style={{ marginLeft: 8 }}>强度 {(pattern.strength * 100).toFixed(0)}%</span>
+          </div>
+          {pattern.evidence.map((item, index) => (
+            <div key={index} className="muted" style={{ fontSize: 'var(--fs-xs)' }}>
+              · {item.dataset}.{item.field} = {item.value}（{item.note}）
+            </div>
+          ))}
+        </div>
+      ))}
+      <table style={{ width: '100%', fontSize: 'var(--fs-xs)', borderCollapse: 'collapse' }} data-intent-layers="">
+        <thead><tr><th style={{ textAlign: 'left' }}>层级</th><th>真实</th><th>沙盘</th><th>一致</th><th>映射估计</th></tr></thead>
+        <tbody>
+          {intent.layers.map((layer) => (
+            <tr key={layer.role}>
+              <td>{layer.role}</td>
+              <td style={{ textAlign: 'right' }}>{directionOf(layer.netFlowReal)} {yi(layer.netFlowReal)}</td>
+              <td style={{ textAlign: 'right' }}>{directionOf(layer.netFlowSim)} {yi(layer.netFlowSim)}</td>
+              <td style={{ textAlign: 'center' }}>{layer.agreement === null ? '—' : layer.agreement ? '✓' : '✗'}</td>
+              <td style={{ textAlign: 'center' }}>
+                {layer.mappedShare
+                  ? `${layer.mappedShare.bucket} ${layer.mappedShare.value.toFixed(2)} [${layer.mappedShare.ci[0].toFixed(2)}, ${layer.mappedShare.ci[1].toFixed(2)}]`
+                  : '—'}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {intent.cohortMapping && (
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)' }} data-cohort-mapping="">
+          映射拟合：{intent.cohortMapping.method} · 窗口 {intent.cohortMapping.windowDays} 日 ·
+          条件数 {Number.isFinite(intent.cohortMapping.conditionNumber) ? intent.cohortMapping.conditionNumber.toFixed(1) : '∞'} ·
+          尺度比中位数 {intent.cohortMapping.diagnostics.scaleRatioMedian === null ? '—' : intent.cohortMapping.diagnostics.scaleRatioMedian.toFixed(3)} ·
+          LODO MAPE {intent.cohortMapping.diagnostics.lodoMape === null ? '—' : (intent.cohortMapping.diagnostics.lodoMape * 100).toFixed(1) + '%'}。
+          {intent.cohortMapping.note}
+        </div>
+      )}
+      {agreements.length > 0 && (
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>
+          层级方向一致 {agreed}/{agreements.length}（真实资金为分档口径，映射是假设）
+        </div>
+      )}
+      {flowSeries && flowSeries.length > 0 && (
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)', marginTop: 6 }}>
+          逐 tick 分层资金序列已就绪（{flowSeries.length} 行，/flow-series）——泳道图见 P2-1 phase 2。
+        </div>
+      )}
+      {intent.unknowable.map((item) => (
+        <div key={item} className="muted" style={{ fontSize: 'var(--fs-xs)' }}>⚠ {item}</div>
+      ))}
+    </section>
+  )
+}
+
+
+/** P2-2：开盘情景假设与日终方向票分别显示。 */
+export function PreopenCard({ forecast }: { forecast?: PreopenForecastView }) {
+  if (!forecast) return <section className="card" id="card-preopen"><h3>盘前情景预测</h3><div className="muted">运行完成后生成。</div></section>
+  return (
+    <section className="card" id="card-preopen" data-preopen-card="">
+      <div className="card-head"><h3>盘前情景预测</h3><span className="chip">冻结 {forecast.date}</span></div>
+      <div className="muted small">{`日终方向投票（模拟种子，拉普拉斯平滑）：涨 ${formatProb(forecast.model.pUp)} · 平 ${formatProb(forecast.model.pFlat)} · 跌 ${formatProb(forecast.model.pDown)}`}</div>
+      <div className="muted small">开盘情景概率未估计；下列开盘区间是假设。</div>
+      {forecast.scenarios.map((scenario) => (
+        <div key={scenario.id} data-scenario={scenario.id} style={{ marginBottom: 8 }}>
+          <div>
+            <strong>{scenario.label}</strong>
+            <span className="muted" style={{ marginLeft: 8 }}>
+              {`开盘假设 ${scenario.openRange[0].toFixed(2)}%~${scenario.openRange[1].toFixed(2)}%`}
+            </span>
+          </div>
+          <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>触发：{scenario.triggers.join('；')}（{scenario.narrative}）</div>
+        </div>
+      ))}
+      <div className="muted small">全体模拟样本（非开盘情景条件分位）：P10 {formatPct(forecast.model.quantiles.p10)} / P50 {formatPct(forecast.model.quantiles.p50)} / P90 {formatPct(forecast.model.quantiles.p90)}</div>
+      {forecast.caveats.filter((caveat) => caveat !== '情景概率来自当日盘面重采样路径的聚类，不是外推').map((caveat) => (
+        <div key={caveat} className="muted" style={{ fontSize: 'var(--fs-xs)' }}>⚠ {caveat}</div>
+      ))}
+    </section>
+  )
+}
+
+
+/** P2-3：复盘差距板——预测带 vs 实际路径 + 四维归因。 */
+
+/** DS-2：信念演进曲线——模型内信念轨迹（非真实数据后验，UI 明示）。 */
+function BeliefCurveCard({ curve }: { curve?: { runId: string; date: string; frozenAt: string; snapshots: Array<{ tick: number; at: string; sessionSoFar: { realized: number; remaining: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number }; close: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number } }; provenance: 'model-internal-trajectory' }> } }) {
+  if (!curve) return <section className="card" id="card-belief"><h3>信念演进</h3><div className="muted">运行完成后生成。</div></section>
+  const rows = curve.snapshots.filter((snapshot) => snapshot.sessionSoFar.close.samples.length > 0)
+  const lines: string[] = []
+  for (let index = 1; index < curve.snapshots.length; index += 1) {
+    const previous = curve.snapshots[index - 1]!
+    const current = curve.snapshots[index]!
+    if (current.sessionSoFar.close.samples.length === 0) continue
+    const delta = current.sessionSoFar.close.pDown - previous.sessionSoFar.close.pDown
+    if (Math.abs(delta) < 0.1) continue
+    lines.push(`tick ${current.tick} 模型${delta > 0 ? '更看跌' : '更看涨'}：跌概率 ${(previous.sessionSoFar.close.pDown * 100).toFixed(0)}% → ${(current.sessionSoFar.close.pDown * 100).toFixed(0)}%`)
+  }
+  return (
+    <section className="card" id="card-belief" data-belief-card="">
+      <div className="card-head">
+        <h3>信念演进</h3>
+        <span className="chip" title="模型在自身模拟世界里各时点的信念；不是根据真实行情更新的后验">模型内信念轨迹</span>
+      </div>
+      <div className="muted small">每个快照 = 当日盘面重采样分布（tick 0/1 样本不足故留空）；曲线显示模型在自己的模拟会话中，「当期认为收盘落在哪」如何演进。非真实数据后验。</div>
+      {rows.length === 0 && <div className="muted">样本不足，未生成轨迹。</div>}
+      {rows.map((snapshot) => (
+        <div key={snapshot.tick} className="belief-row" data-belief-tick={snapshot.tick}>
+          <span className="belief-tick">tick {snapshot.tick}</span>
+          <span className="belief-realized">已实现 {(snapshot.sessionSoFar.realized * 100).toFixed(2)}%</span>
+          <span className="belief-band">
+            全日收盘 P10 {(snapshot.sessionSoFar.close.quantiles.p10 * 100).toFixed(2)}% ～
+            P50 {(snapshot.sessionSoFar.close.quantiles.p50 * 100).toFixed(2)}% ～
+            P90 {(snapshot.sessionSoFar.close.quantiles.p90 * 100).toFixed(2)}%
+          </span>
+          <span className="belief-prob">跌 {(snapshot.sessionSoFar.close.pDown * 100).toFixed(0)}%</span>
+        </div>
+      ))}
+      {lines.length > 0 && (
+        <div className="muted small">修正轨迹：{lines.join('；')}</div>
+      )}
+    </section>
+  )
+}
+
+function formatPathCoverage(value?: number | null): string {
+  return value == null ? '不可估' : `${(value * 100).toFixed(0)}%`
+}
+
+export function ReviewGapBoard({ gap }: { gap?: ReviewGapView }) {
+  if (!gap) return <section className="card" id="card-gap"><h3>复盘差距</h3><div className="muted">运行完成后生成。</div></section>
+  if (!gap.scored) {
+    return (
+      <section className="card" id="card-gap">
+        <div className="card-head"><h3>复盘差距</h3></div>
+        <div className="muted">{gap.blockedReason ? `评分被阻断：${gap.blockedReason}` : '尚未评分（sealed 未就绪）'}</div>
+      </section>
+    )
+  }
+  const pct = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${(v * 100).toFixed(2)}%`)
+  return (
+    <section className="card" id="card-gap" data-gap-board="">
+      <div className="card-head"><h3>复盘差距</h3><span className="chip">{gap.date}</span>
+        {gap.pathScore?.normalizedCrps != null && (
+          <span className="chip" title="CRPS ÷ 当日已实现平均绝对变动；越低越好，跨日可比">路径分 {gap.pathScore.normalizedCrps.toFixed(2)}</span>
+        )}
+      </div>
+      {gap.pathScore && gap.pathScore.pathsUsed > 0 && (
+        <div className="muted small" data-gap-path-score="">
+          {`路径分布评分：CRPS ${gap.pathScore.crps?.toFixed(5) ?? '不可估'}｜归一化 ${gap.pathScore.normalizedCrps?.toFixed(2) ?? '不可估'}｜逐 tick 带覆盖 ${formatPathCoverage(gap.pathScore.coverage)}（${gap.pathScore.ticksScored}/${gap.pathScore.ticksTotal}）｜路径 ${gap.pathScore.pathsUsed} 条`}
+          {gap.pathScore.lowVariation ? '｜当日近乎无波动，归一化比值不可估' : ''}
+        </div>
+      )}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
+        <div><div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>方向预测</div><strong>{gap.direction.predicted ?? '—'}{gap.direction.hit ? ' ✓' : ''}</strong></div>
+        <div><div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>实际</div><strong>{pct(gap.realized)}</strong></div>
+        <div><div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>幅度误差(vs p50)</div><strong>{gap.magnitudeError === null ? '—' : pct(gap.magnitudeError)}</strong></div>
+        <div><div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>带内覆盖</div><strong>{gap.path.bandCoverage === null ? '—' : `${(gap.path.bandCoverage * 100).toFixed(0)}%`}</strong></div>
+      </div>
+      <div style={{ marginTop: 8 }}>
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>预测带：P10 {pct(gap.quantiles?.p10)} / P50 {pct(gap.quantiles?.p50)} / P90 {pct(gap.quantiles?.p90)}｜实际逐 tick 落在带内 {gap.path.inBand} 次、带外 {gap.path.outBand} 次</div>
+      </div>
+      <div style={{ marginTop: 8 }}>
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>分层资金归因（真实 vs 沙盘方向）</div>
+        {gap.attribution.layers.map((layer) => (
+          <div key={layer.role} style={{ fontSize: 'var(--fs-xs)' }}>
+            {layer.role}：真实 {layer.directionReal} / 沙盘 {layer.directionSim} {layer.agreement === null ? '' : layer.agreement ? '✓' : '✗'}
+          </div>
+        ))}
+        <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>当日新闻（盘前可见）：</div>
+        {gap.attribution.news.map((item, index) => (
+          <div key={index} style={{ fontSize: 'var(--fs-xs)' }}>· [{item.availableAt.slice(5, 16)}] tone={item.tone ?? '—'} {item.title}</div>
+        ))}
+        {gap.attribution.processDistorted && (
+          <div style={{ fontSize: 'var(--fs-xs)', color: '#c9a227' }}>⚠ 过程失真：模拟波动超出真实基线阈值带，幅度归因仅供参考</div>
+        )}
+      </div>
+      {gap.caveats.map((caveat) => (
+        <div key={caveat} className="muted" style={{ fontSize: 'var(--fs-xs)' }}>⚠ {caveat}</div>
+      ))}
+    </section>
+  )
+}
+
 function ReviewCard({ review }: { review?: ReviewView }) {
   if (!review || review.paragraphs.length === 0) {
     return <section className="card" id="card-review"><h3>收盘复盘</h3><div className="muted">运行完成后生成。</div></section>
@@ -1485,6 +1834,13 @@ function DecisionStream({ decisions, max, filter, onClear, innerRef }: {
                 )}
                 <div className="muted small">置信度 {decision.confidence.toFixed(2)}{decision.packetHash ? ` · 信息包 ${decision.packetHash.slice(0, 12)}…` : ''}</div>
                 <div className="muted small">{decision.reason}</div>
+                {decision.analysis && (
+                  <div className="muted small" data-decision-analysis="">
+                    {decision.analysis.degraded
+                      ? `LLM 叙事分析降级（${decision.analysis.model}），交易决策保持规则内核。`
+                      : `LLM 叙事（不参与交易）：${decision.analysis.narrative ?? '—'}${decision.analysis.anomalies?.length ? `；异常：${decision.analysis.anomalies.join('、')}` : ''}${decision.analysis.scenarioTags?.length ? `；情景：${decision.analysis.scenarioTags.join('、')}` : ''}`}
+                  </div>
+                )}
               </details>
             </div>
             <div className="decision-qty">{decision.qty > 0 ? `${decision.qty.toLocaleString()} 份` : '—'}</div>
@@ -1506,8 +1862,13 @@ function InjectionPanel(props: {
   setAudience: (value: 'all' | 'retail' | 'institution' | 'northbound') => void
   temperature: number
   setTemperature: (value: number) => void
+  structuralParam: keyof StructuralParameters
+  setStructuralParam: (value: keyof StructuralParameters) => void
+  structuralValue: number
+  setStructuralValue: (value: number) => void
   onInject: () => void
   onSentiment: () => void
+  onStructural: () => void
   series: SeriesPoint[]
   branchCount: number
   busy: boolean
@@ -1539,21 +1900,40 @@ function InjectionPanel(props: {
         <input type="range" min={-100} max={100} value={props.temperature} onChange={(event) => props.setTemperature(Number(event.target.value))} />
       </label>
       <button className="ghost" onClick={props.onSentiment} disabled={props.busy}>调节情绪并分叉</button>
+      <div className="divider" />
+      <label className="field"><span>结构参数（do-causus）</span>
+        <select value={props.structuralParam} onChange={(event) => props.setStructuralParam(event.target.value as keyof StructuralParameters)}>
+          <option value="impactCoefficient">价格冲击系数</option>
+          <option value="marginMaintenanceRatio">强平维持担保比例</option>
+          <option value="redemptionSensitivity">赎回压力敏感度</option>
+          <option value="stopLossPct">游资止损线</option>
+          <option value="liquidationPct">游资清盘线</option>
+          <option value="stateSupportBudgetFraction">国家队日预算比例</option>
+        </select>
+      </label>
+      <label className="field"><span>参数值</span>
+        <input type="number" step="0.01" value={props.structuralValue} onChange={(event) => props.setStructuralValue(Number(event.target.value))} />
+      </label>
+      <button className="ghost" onClick={props.onStructural} disabled={props.busy}>应用参数并分叉</button>
       <div className="muted small">将创建分支 {nextBranch}：在 {where} 停住并分叉，基线保留；分支只做对照，不参与评分。</div>
     </section>
   )
 }
 
-function ForecastCard({ forecast }: { forecast?: Forecast }) {
+export function ForecastCard({ forecast }: { forecast?: Forecast }) {
   if (!forecast) return <section className="card" id="card-forecast"><h3>次日预测</h3><div className="muted">运行后生成。</div></section>
   const { daily } = forecast
   return (
     <section className="card" id="card-forecast">
-      <div className="card-head"><h3>次日方向</h3><span className="chip">{daily.sampled ? `重采样 ${daily.iterations} 路径` : `种子 ${forecast.seeds.length}`}</span></div>
+      <div className="card-head"><h3>次日方向</h3><span className="chip" title="模拟种子日终方向票，拉普拉斯平滑">{`日终方向投票 · ${forecast.seeds.length} 个模拟种子`}</span></div>
       <div className="prob-bars">
         <Prob label="涨" value={daily.pUp} className="up" />
         <Prob label="平" value={daily.pFlat} className="flat" />
         <Prob label="跌" value={daily.pDown} className="down" />
+      </div>
+      <div className="muted small">
+        {daily.sampled ? `当日盘面重采样 · ${daily.iterations} 条路径（不是次日预测区间）`
+          : `未重采样 · ${daily.iterations} 次模拟结果${daily.iterations === 1 ? '（点估计）' : '（经验样本）'}，不构成预测区间`}
       </div>
       <div className="quantiles">
         <span>P10 {formatPct(daily.quantiles.p10)}</span>
@@ -1562,9 +1942,7 @@ function ForecastCard({ forecast }: { forecast?: Forecast }) {
         <span>P10–P90 {formatPct(daily.intervalWidth)}</span>
       </div>
       <div className="muted small">
-        LLM 决策跨种子复用：{forecast.llmReusedAcrossSeeds ? '是' : '否'}；
-        {daily.sampled ? '分位数为当日盘面重采样得到的模拟区间，不含未来漂移假设。' : '未重采样，分位数为点估计，不构成区间。'}
-        不构成统计结论。
+        LLM 叙事分析跨种子复用：{forecast.llmReusedAcrossSeeds ? '是' : '否'}；模拟输出，不构成统计结论。
       </div>
     </section>
   )
@@ -1579,7 +1957,7 @@ function Prob({ label, value, className }: { label: string; value: number; class
   )
 }
 
-function AuditCard({ audit }: { audit?: AuditView }) {
+function AuditCard({ audit, structural }: { audit?: AuditView; structural?: StructuralParameters }) {
   if (!audit) return <section className="card"><h3>审计</h3><div className="muted">运行后生成。</div></section>
   return (
     <section className="card" id="card-audit">
@@ -1590,14 +1968,16 @@ function AuditCard({ audit }: { audit?: AuditView }) {
         <div className="readiness-row"><span>信息窗口</span><b>{audit.infoWindow.from ? audit.infoWindow.from.slice(5, 16) : '—'} → {audit.infoWindow.to.slice(5, 16)}</b></div>
         <div className="readiness-row"><span>拒绝未来记录</span><b>{audit.rejectedFutureRecords}</b></div>
         <div className="readiness-row"><span>LLM</span><b>调用 {audit.llm.calls} · 缓存 {audit.llm.cacheHits} · 降级 {audit.llm.degraded}</b></div>
+        <div className="readiness-row"><span>LLM 叙事分析</span><b>调用 {audit.llm.analysisCalls ?? 0} · 缓存 {audit.llm.analysisCacheHits ?? 0} · 降级 {audit.llm.analysisDegraded ?? 0}（不参与交易）</b></div>
         <div className="readiness-row"><span>Token</span><b>{audit.llm.inputTokens} 入 / {audit.llm.outputTokens} 出</b></div>
+        {structural && <div className="readiness-row"><span>结构参数</span><b>冲击 {structural.impactCoefficient.toFixed(2)} · 强平线 {(structural.marginMaintenanceRatio * 100).toFixed(0)}% · 止损 {(structural.stopLossPct * 100).toFixed(0)}%</b></div>}
         <div className="readiness-row"><span>事件哈希</span><b title={audit.eventLogHash}>{audit.eventLogHash.slice(0, 12)}…</b></div>
       </div>
     </section>
   )
 }
 
-function ScoreCard({ score }: { score?: ScoreView }) {
+export function ScoreCard({ score }: { score?: ScoreView }) {
   if (!score) return <section className="card"><h3>评分</h3><div className="muted">运行后生成。</div></section>
   const result = score.score
   const random = result.baselines.find((baseline) => baseline.name === 'random')
@@ -1616,18 +1996,38 @@ function ScoreCard({ score }: { score?: ScoreView }) {
         </div>
       </div>
       {!result.scored && <div className="warn-text">不可评分：{result.blockedReason === 'counterfactual' ? '反事实分支' : result.blockedReason ?? '缺少真实结果'}</div>}
+      {result.path && result.path.pathsUsed > 0 ? (
+        <div className="muted small" data-path-score="">
+          {`路径分（${result.path.pathsUsed} 条重采样路径 vs 已实现路径）：CRPS ${result.path.crps?.toFixed(5) ?? '不可估'}`}｜
+          归一化 <b>{result.path.normalizedCrps?.toFixed(2) ?? '不可估'}</b>（CRPS ÷ 当日已实现平均绝对变动，跨日可比）｜
+          {`逐 tick 带覆盖 ${formatPathCoverage(result.path.coverage)}（${result.path.ticksScored}/${result.path.ticksTotal} tick 参评）`}
+          {result.path.lowVariation ? '｜当日近乎无波动，归一化比值不可估' : ''}
+        </div>
+      ) : result.scored ? (
+        <div className="muted small">本日无重采样路径（点估计），未产生路径分；方向与 Brier 照常。</div>
+      ) : null}
       {result.scored && (
         <>
           <div className="score-grid">
             <div><span className="muted">真实收益</span><b className={result.realized && result.realized.returnT >= 0 ? 'up' : 'down'}>{result.realized ? `${result.realized.returnT >= 0 ? '涨 ' : '跌 '}${formatPct(result.realized.returnT)}` : '—'}</b></div>
             <div><span className="muted">Brier</span><b>{result.brier.multiclass.toFixed(3)}</b></div>
-            <div><span className="muted">ECE</span><b>{result.calibration.ece.toFixed(3)}</b></div>
+            <div title={DAILY_PROBABILITY_ERROR_TITLE}><span className="muted">上涨概率绝对误差</span><b>{result.calibration.ece.toFixed(3)}</b></div>
             <div><span className="muted">换手率</span><b>{result.process.turnoverRate.toFixed(2)}x</b></div>
           </div>
           {underBaseline && <div className="warn-text">Brier 未跑赢随机基线，评分仅作过程参考。</div>}
           <div className="baselines">
-            {result.baselines.map((baseline) => <div key={baseline.name}><span>{baseline.name}</span><b>{baseline.brier.toFixed(3)}</b></div>)}
+            {result.baselines.map((baseline) => (
+              <div key={baseline.name} title={baseline.degraded ? '无可用历史样本，已退化为文档化先验（不是测得的基线）' : `历史样本 ${baseline.sampleSize ?? '—'} 日`}>
+                <span>{BASELINE_LABEL[baseline.name] ?? baseline.name}{baseline.degraded ? '（退化）' : ''}</span>
+                <b>{baseline.brier.toFixed(3)}</b>
+              </div>
+            ))}
           </div>
+          {result.history && (
+            <div className="muted small" data-history="">
+              基线历史：n={result.history.n}{result.history.degraded ? '（degraded：无可用历史，基线退化为统一先验）' : ''}
+            </div>
+          )}
           <div className="section-label">校准分桶（P(涨)）</div>
           {(() => {
             const filled = result.calibration.bins.filter((bin) => bin.count > 0)
@@ -1686,7 +2086,7 @@ function ScoreCard({ score }: { score?: ScoreView }) {
         <summary>指标说明（怎么读这些数）</summary>
         <dl>
           <div><dt>Brier</dt><dd>三分类概率与真实结果的平均平方误差，越小越好；随机瞎猜约 0.667，跑不赢随机就只当过程参考。</dd></div>
-          <div><dt>ECE</dt><dd>把样本按预测概率分桶后，「预测上涨概率」与「实际上涨频率」的平均差，衡量说「60%」时是不是真有 60%。</dd></div>
+          <div><dt>ECE</dt><dd>池化 ECE 是各概率桶的预测均值与实际上涨频率的绝对差，按桶内样本数加权。逐日误差是 |pUp−y|，它的平均值不是池化校准误差；少量日期或粗概率网格也不足以证明校准质量。</dd></div>
           <div><dt>校准分桶</dt><dd>每行是一段预测概率区间；样本 &lt; 5 的桶标「样本不足」，单日运行通常只有 1 个样本，不能当校准结论。</dd></div>
           <div><dt>换手率</dt><dd>当日成交量 ÷ 基线日成交量；&gt;1 表示比参照日更活跃。</dd></div>
           <div><dt>波动率</dt><dd>逐 tick 收益的标准差（5 分钟一根）。「过程失真」指它相对快照历史 5 分钟基线越界，或涨停 tick 超限。</dd></div>
@@ -1790,3 +2190,4 @@ function formatWan(cents: number): string {
 function formatWanShares(shares: number): string {
   return `${(shares / 10_000).toFixed(1)} 万`
 }
+

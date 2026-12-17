@@ -12,6 +12,7 @@ __pycache__/
 .aby-runs/
 .aby-cache/
 .scratch/
+forecasts/
 
 # Generated data — regenerate locally (see data/README.md)
 data/snapshots/

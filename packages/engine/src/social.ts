@@ -1,5 +1,6 @@
 import type { Agent, AgentRole, States } from '@aby/contracts'
 import { clamp } from '@aby/contracts'
+import { instrumentSpec } from './instrument.ts'
 
 export interface SocialNode {
   agentId: string
@@ -60,6 +61,7 @@ export interface GroupMetrics {
 }
 
 const ROLE_INFLUENCE: Record<AgentRole, number> = {
+  state_stabilizer: 0,
   retail_momentum: 0.2,
   retail_value: 0.15,
   retail_trapped: 0.15,
@@ -69,6 +71,7 @@ const ROLE_INFLUENCE: Record<AgentRole, number> = {
   mutual_fund: 0.45,
   insurer: 0.3,
   northbound_arb: 0.5,
+  quant_statarb: 0.25,
 }
 
 export function buildSocialGraph(agents: Agent[]): SocialGraph {
@@ -286,17 +289,18 @@ export function propagateContagion(
 
 export function actionsFromFills(
   agents: Agent[],
-  fills: Array<{ agentId: string; side: 'buy' | 'sell'; qty: number }>,
+  fills: Array<{ agentId: string; side: 'buy' | 'sell'; qty: number; symbol?: string; notional?: number }>,
   equityOf: (agent: Agent) => number,
   price = 1,
 ): Map<string, SocialAction> {
   const actions = new Map<string, SocialAction>()
   const byId = new Map(agents.map((agent) => [agent.profile.agentId, agent]))
-  const totals = new Map<string, { buy: number; sell: number }>()
+  const totals = new Map<string, { buy: number; sell: number; notional: number }>()
   for (const fill of fills) {
-    const current = totals.get(fill.agentId) ?? { buy: 0, sell: 0 }
+    const current = totals.get(fill.agentId) ?? { buy: 0, sell: 0, notional: 0 }
     if (fill.side === 'buy') current.buy += fill.qty
     else current.sell += fill.qty
+    current.notional += fill.notional ?? fill.qty * price * instrumentSpec(fill.symbol ?? '510300').multiplier
     totals.set(fill.agentId, current)
   }
   for (const agent of agents) {
@@ -306,12 +310,11 @@ export function actionsFromFills(
       continue
     }
     const side = flow.buy >= flow.sell ? 'buy' : 'sell'
-    const qty = Math.max(flow.buy, flow.sell)
     const equity = Math.max(1, equityOf(byId.get(agent.profile.agentId) ?? agent))
     actions.set(agent.profile.agentId, {
       agentId: agent.profile.agentId,
       side,
-      strength: clamp(((qty * price * 100) / equity) * 20, 0.05, 1),
+      strength: clamp((flow.notional / equity) * 20, 0.05, 1),
     })
   }
   return actions

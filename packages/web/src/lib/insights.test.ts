@@ -37,8 +37,8 @@ function point(tick: number, last: number, limitState: SeriesPoint['limitState']
   return { tick, at: `2026-01-06T${String(9 + Math.floor(tick / 12)).padStart(2, '0')}:00:00+08:00`, last, volume: 100, limitState, fear: 0.3, greed: 0.4, dispersion: 0.02 }
 }
 
-// 5 resampled paths against a ±0.10% flat band: 3 up, 1 flat, 1 down → Laplace-smoothed
-// 0.50 / 0.25 / 0.25, so the numbers below agree with the quantiles rather than float past them.
+// Two up seed runs against a ±0.10% flat band give smoothed probabilities
+// 0.60 / 0.20 / 0.20. The five resampled paths are a separate sample.
 const forecast: Forecast = {
   forecastId: 'f1',
   runId: 'run-1',
@@ -46,7 +46,7 @@ const forecast: Forecast = {
   horizon: 1,
   asOf: '2026-01-06T15:00:00+08:00',
   daily: {
-    pUp: 0.5, pDown: 0.25, pFlat: 0.25, flatBand: 0.001,
+    pUp: 0.6, pDown: 0.2, pFlat: 0.2, flatBand: 0.001,
     quantiles: { p10: -0.00488, p50: 0.003, p90: 0.009 },
     samples: [-0.008, -0.0002, 0.003, 0.006, 0.011],
     iterations: 5,
@@ -106,17 +106,23 @@ describe('buildCloseSummary', () => {
     expect(items[0]!.links.some((link) => link.filter.kind === 'ticks')).toBe(true)
     expect(items[1]!.lines[0]).toContain('机构 +5.14 亿元')
     expect(items[1]!.lines[1]).toContain('散户 −1.50 亿元')
-    expect(items[2]!.lines[0]).toContain('50.0%')
-    expect(items[2]!.lines[2]).toContain('25.0%')
-    expect(items[2]!.lines[3]).toContain('5 条')
-    expect(items[2]!.lines[3]).toContain('重采样')
+    const scenario = items[2]!
+    expect(scenario.lines[0]).toContain('60.0%')
+    expect(scenario.lines[2]).toContain('20.0%')
+    expect(scenario.lines.slice(0, 3).join(' ')).not.toMatch(/P10|P50|P90/)
+    expect(scenario.lines[3]).toContain('2 个模拟种子')
+    expect(scenario.lines[4]).toContain('5 条')
+    expect(scenario.lines[4]).toContain('重采样')
+    expect(scenario.lines[4]).toContain('P90')
     expect(items[2]!.links).toHaveLength(3)
   })
 
   it('says a point estimate is a point estimate when nothing was resampled', () => {
     const items = buildCloseSummary({ series: [point(0, 4)], flows, forecast: { ...forecast, daily: { ...forecast.daily, sampled: false, iterations: 1 } }, branchLabel: '基线' })
-    expect(items[2]!.lines[3]).toContain('未重采样')
-    expect(items[2]!.lines[3]).toContain('不构成区间')
+    const summary = items[2]!.lines.join(' ')
+    expect(summary).toContain('未重采样')
+    expect(summary).toContain('点估计')
+    expect(summary).toContain('不构成区间')
   })
 
   it('compares a branch against the baseline day base instead of its own fork price', () => {

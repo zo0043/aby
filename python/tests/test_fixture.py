@@ -54,13 +54,15 @@ def test_fixture_has_48_bars_and_expected_files(tmp_path: Path) -> None:
         "stream/social.jsonl",
         "stream/fundflow.jsonl",
         "baseline/holdings.jsonl",
+        "baseline/style_lanes.jsonl",
         "baseline/pcf.json",
         "baseline/nav.json",
         "sealed/outcome_bars_5m.jsonl",
     } == paths
     assert manifest["counts"]["simulated"] > 0
     assert manifest["missing"] == [
-        {"dataset": "pcf_weights", "field": "*", "count": 1, "policy": "proxy fallback"}
+        {"dataset": "pcf_weights", "field": "*", "count": 1, "policy": "proxy fallback"},
+        {"dataset": "style_lanes", "field": "*", "count": 1, "policy": "null"},
     ]
 
 

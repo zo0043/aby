@@ -52,6 +52,7 @@ FILE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("stream/social.jsonl", "jsonl", "social_digest@1.0.0", "stream"),
     ("stream/fundflow.jsonl", "jsonl", "fund_flow@1.0.0", "stream"),
     ("baseline/holdings.jsonl", "jsonl", "holding_proxy@1.0.0", "baseline"),
+    ("baseline/style_lanes.jsonl", "jsonl", "style_lane@1.0.0", "baseline"),
     ("baseline/pcf.json", "json", "pcf@1.0.0", "baseline"),
     ("baseline/nav.json", "json", "etf_nav@1.0.0", "baseline"),
     ("sealed/outcome_bars_5m.jsonl", "jsonl", "bar_5m@1.0.0", "sealed"),
@@ -65,6 +66,7 @@ COUNTED_PATHS = {
     "stream/social.jsonl",
     "stream/fundflow.jsonl",
     "baseline/holdings.jsonl",
+    "baseline/style_lanes.jsonl",
     "sealed/outcome_bars_5m.jsonl",
 }
 
@@ -105,6 +107,7 @@ class SnapshotData:
     social: list[dict[str, Any]] = field(default_factory=list)
     fundflow: list[dict[str, Any]] = field(default_factory=list)
     holdings: list[dict[str, Any]] = field(default_factory=list)
+    style_lanes: list[dict[str, Any]] = field(default_factory=list)
     pcf: dict[str, Any] | None = None
     nav: dict[str, Any] | None = None
     sealed_bars: list[dict[str, Any]] = field(default_factory=list)
@@ -204,6 +207,7 @@ def _content_for(data: SnapshotData) -> dict[str, bytes]:
         "stream/social.jsonl": jsonl_bytes(data.social),
         "stream/fundflow.jsonl": jsonl_bytes(data.fundflow),
         "baseline/holdings.jsonl": jsonl_bytes(data.holdings),
+        "baseline/style_lanes.jsonl": jsonl_bytes(data.style_lanes),
         "baseline/pcf.json": json_bytes(data.pcf, pretty=True),
         "baseline/nav.json": json_bytes(data.nav, pretty=True),
         "sealed/outcome_bars_5m.jsonl": jsonl_bytes(sealed),
@@ -245,6 +249,7 @@ def _count_records(data: SnapshotData) -> dict[str, Any]:
         "social": data.social,
         "fundflow": data.fundflow,
         "holdings": data.holdings,
+        "style_lanes": data.style_lanes,
         "sealed": data.sealed_bars if data.include_sealed else [],
     }
     totals = {"real": 0, "proxy": 0, "simulated": 0}
@@ -284,6 +289,7 @@ def _aggregate_missing(data: SnapshotData, allow_partial: bool) -> list[dict[str
         "sentiment": data.social,
         "moneyflow": data.fundflow,
         "holdings_proxy": data.holdings,
+        "style_lanes": data.style_lanes,
         "etf_nav": data.nav,
     }
     missing_hard = [name for name, value in hard.items() if not value]
@@ -566,6 +572,7 @@ def _count_from_files(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         "stream/social.jsonl": "social",
         "stream/fundflow.jsonl": "fundflow",
         "baseline/holdings.jsonl": "holdings",
+        "baseline/style_lanes.jsonl": "style_lanes",
         "sealed/outcome_bars_5m.jsonl": "sealed",
     }
     for entry in manifest["files"]:

@@ -17,6 +17,7 @@ import type {
 } from '@aby/contracts'
 import { canonicalJson, clamp, sha256Hex } from '@aby/contracts'
 import { tradingMinutesBetween } from './time.ts'
+import { interpretNews, type InterpretedNews } from './interpret.ts'
 
 /** Audience targeting: retail includes active traders, institution includes quant. */
 export function audienceMatches(audience: Audience, cohort: Cohort): boolean {
@@ -96,7 +97,15 @@ export function buildInformationPacket(agent: Agent, ctx: PacketContext): Inform
   const extra = (ctx.extraNews ?? [])
     .filter((n) => n.availableAt <= view.asOf)
     .filter((n) => !n.audience || audienceMatches(n.audience, agent.profile.cohort))
-  const allNews = [...view.news, ...extra]
+  // DS-6: audience controls who can see the headline; interpretation controls
+  // when it arrives and what direction it points. Pending means "readable but
+  // not yet diffused to this cohort", not "seen and neutral".
+  const eligible = [...view.news, ...extra]
+    .filter((n) => n.availableAt <= view.asOf)
+    .filter((n) => !n.audience || audienceMatches(n.audience, agent.profile.cohort))
+  const interpreted = eligible.map((n) => interpretNews(n, agent.profile.cohort, view.asOf))
+  const pendingNews = interpreted.filter((n): n is null => n === null).length
+  const allNews = interpreted.filter((n): n is InterpretedNews => n !== null)
   const topK = agent.profile.cohort === 'retail' ? 5 : agent.profile.cohort === 'hot_money' ? 6 : 8
   const attention = agent.profile.traits.attention
   const newsGate = agent.profile.cohort === 'retail' ? 0.22 + 0.45 * (1 - attention) : 0
@@ -111,23 +120,25 @@ export function buildInformationPacket(agent: Agent, ctx: PacketContext): Inform
     .sort((a, b) => {
       const sa = effectiveSalience(a, view.asOf)
       const sb = effectiveSalience(b, view.asOf)
-      if (sa === null && sb === null) return b.availableAt.localeCompare(a.availableAt)
+      if (sa === null && sb === null) return b.effectiveAt.localeCompare(a.effectiveAt)
       if (sa === null) return 1
       if (sb === null) return -1
-      return sb - sa || b.availableAt.localeCompare(a.availableAt)
+      return sb - sa || b.effectiveAt.localeCompare(a.effectiveAt)
     })
     .slice(0, topK)
     .map((n) => ({
       newsId: n.newsId,
-      title: n.title,
-      summary: (n.body ?? '').slice(0, 160),
+      title: eligible.find((item) => item.newsId === n.newsId)?.title ?? n.newsId,
+      summary: (eligible.find((item) => item.newsId === n.newsId)?.body ?? '').slice(0, 160),
       tone: effectiveTone(n, view.asOf),
       salience: effectiveSalience(n, view.asOf),
-      availableAt: n.availableAt,
-      sourceName: n.sourceName,
-      credibility: credibilityOf(n.sourceName),
+      availableAt: n.effectiveAt,
+      sourceName: eligible.find((item) => item.newsId === n.newsId)?.sourceName ?? '',
+      credibility: n.credibility,
       untrusted: true,
-      audience: n.audience,
+      audience: eligible.find((item) => item.newsId === n.newsId)?.audience,
+      rawTone: n.rawTone,
+      effectiveAt: n.effectiveAt,
     }))
   const signals: ChannelSignals = {
     moneyflow: moneyflowSignal(
@@ -187,6 +198,7 @@ export function buildInformationPacket(agent: Agent, ctx: PacketContext): Inform
       truncated: allNews.length > topK,
       packetInjected: extra.length > 0,
       newsUnscored: newsView.filter((item) => item.tone === null || item.salience === null).length,
+      pendingNews,
     },
   }
   const hash = sha256Hex(canonicalJson(packet))
@@ -204,10 +216,10 @@ function historicalVol(history: Price[]): number {
   return clamp(Math.sqrt(variance), 0.0002, 0.05)
 }
 
-function effectiveSalience(item: { salience: number | null; availableAt: string }, asOf: string): number | null {
+function effectiveSalience(item: { salience: number | null; effectiveAt: string }, asOf: string): number | null {
   if (item.salience === null) return null
   // Market time, not wall time: overnight headlines are still fresh at the open.
-  const ageMinutes = tradingMinutesBetween(item.availableAt, asOf)
+  const ageMinutes = tradingMinutesBetween(item.effectiveAt, asOf)
   return Math.round(item.salience * Math.exp(-ageMinutes / 45) * 1e6) / 1e6
 }
 
@@ -221,17 +233,10 @@ function effectiveSalience(item: { salience: number | null; availableAt: string 
  */
 export const NEWS_TONE_HALF_LIFE_MINUTES = 480
 
-function effectiveTone(item: { tone: number | null; availableAt: string }, asOf: string): number | null {
+function effectiveTone(item: { tone: number | null; effectiveAt: string }, asOf: string): number | null {
   if (item.tone === null) return null
-  const influence = 0.5 ** (tradingMinutesBetween(item.availableAt, asOf) / NEWS_TONE_HALF_LIFE_MINUTES)
+  const influence = 0.5 ** (tradingMinutesBetween(item.effectiveAt, asOf) / NEWS_TONE_HALF_LIFE_MINUTES)
   return Math.round((0.5 + (item.tone - 0.5) * influence) * 1e6) / 1e6
-}
-
-function credibilityOf(sourceName: string): number {
-  if (/新华社|证监会|上交所|深交所|证券时报|中国证券报|人民银行/.test(sourceName)) return 1
-  if (/财联社|第一财经|证券日报|中证报|交易所/.test(sourceName)) return 0.85
-  if (/用户注入|股吧|论坛|微博/.test(sourceName)) return 0.55
-  return 0.7
 }
 
 export function aggregateTone(news: NewsView[], trust = 0.5): { tone: number; negative: number; positive: number; scoredCount: number } {

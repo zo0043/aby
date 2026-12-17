@@ -14,8 +14,43 @@ export interface PanelConfig {
   port?: number
   ticketTtlMs?: number
   staticDir?: string
+  /** URL prefix the dist was built with (e.g. '/aby-panel/'); stripped on every request. */
+  basePath?: string
   sse?: SseHubOptions
   scheduler?: SandboxScheduler
+  /** Clock used by `/api/health` staleness math; injectable so tests are not wall-clock bound. */
+  now?: () => Date
+}
+
+/**
+ * A snapshot is stale once the newest available replay day's session close (`<date>T15:00+08:00`)
+ * is older than this many hours. 72h = one weekend plus a holiday Monday, so a long weekend does
+ * not raise a false alarm while a genuinely dead loop (no fresh data) is caught within three days.
+ * Documented in docs/ODD.md §5.5 alongside the health contract.
+ */
+export const STALE_SNAPSHOT_HOURS = 72
+
+/** Market close (Asia/Shanghai) on a replay date; the instant the newest snapshot stops being current. */
+const SESSION_CLOSE_UTC_OFFSET = '+08:00'
+
+function snapshotCloseInstant(date: string): number {
+  const parsed = Date.parse(`${date}T15:00:00${SESSION_CLOSE_UTC_OFFSET}`)
+  return Number.isFinite(parsed) ? parsed : Number.NaN
+}
+
+export interface HealthReport {
+  ok: boolean
+  version: string
+  /** Legacy field kept for existing callers: recent runs the runtime knows about. */
+  activeRuns: number
+  /** Machine-readable reasons the loop is not healthy; empty when `ok` is true. */
+  reasons: string[]
+  lastSnapshotDate: string | null
+  lastSnapshotAgeHours: number | null
+  lastCycleAt: string | null
+  schedulerJobCount: number
+  lastRunStatus: string | null
+  thresholds: { staleSnapshotHours: number }
 }
 
 interface Session {
@@ -40,8 +75,13 @@ export class PanelServer {
       port: config.port ?? 0,
       ticketTtlMs: config.ticketTtlMs ?? 60_000,
       staticDir: config.staticDir ?? fileURLToPath(new URL('../../web/dist', import.meta.url)),
+      /** URL prefix the dist is served under (remote reverse-proxy deployment).
+       *  The loopback server ALSO accepts this prefix so one dist works in both
+       *  modes — otherwise vite base=/aby-panel/ blank-screens the local panel. */
+      basePath: config.basePath ?? '',
       sse: config.sse ?? {},
       scheduler: config.scheduler,
+      now: config.now ?? (() => new Date()),
     }
     this.scheduler = config.scheduler
     this.events = new SseHub((runId, branchId) => this.runtime.getState(runId, branchId), this.config.sse)
@@ -83,10 +123,64 @@ export class PanelServer {
     })
   }
 
+  /**
+   * `/api/health` answers the real delivery question: is the loop alive? The old handler returned
+   * `{ok:true}` unconditionally, so it reported green with zero jobs and months-stale data. `ok` is
+   * now derived from documented staleness (see STALE_SNAPSHOT_HOURS) plus loop wiring, and every
+   * failing condition is spelled out in `reasons` instead of being hidden behind a boolean.
+   */
+  private healthReport(): HealthReport {
+    const now = this.config.now()
+    const lastSnapshotDate = [...this.runtime.listSnapshotDates()].sort().at(-1) ?? null
+    const closeMs = lastSnapshotDate ? snapshotCloseInstant(lastSnapshotDate) : Number.NaN
+    const lastSnapshotAgeHours = Number.isFinite(closeMs)
+      ? Math.round(((now.getTime() - closeMs) / 3_600_000) * 10) / 10
+      : null
+
+    const jobs = this.scheduler?.list() ?? []
+    const schedulerJobCount = jobs.length
+    const attemptTimes = jobs
+      .map((job) => job.lastAttemptAt)
+      .filter((value): value is string => typeof value === 'string')
+    const lastCycleAt = attemptTimes.length > 0 ? attemptTimes.sort().at(-1)! : null
+    const lastRunStatus = this.runtime.listRuns(1).at(-1)?.status ?? null
+
+    const reasons: string[] = []
+    if (!this.scheduler) reasons.push('scheduler-unavailable')
+    else if (schedulerJobCount === 0) reasons.push('no-scheduled-jobs')
+    if (lastSnapshotDate === null) reasons.push('no-snapshot')
+    if (lastSnapshotAgeHours !== null && lastSnapshotAgeHours > STALE_SNAPSHOT_HOURS) {
+      reasons.push(`snapshot-stale(${lastSnapshotAgeHours}h>${STALE_SNAPSHOT_HOURS}h)`)
+    }
+    if (lastRunStatus === 'failed') reasons.push('last-run-failed')
+
+    return {
+      ok: reasons.length === 0,
+      version: '0.1.0',
+      activeRuns: this.runtime.listRuns(100).length,
+      reasons,
+      lastSnapshotDate,
+      lastSnapshotAgeHours,
+      lastCycleAt,
+      schedulerJobCount,
+      lastRunStatus,
+      thresholds: { staleSnapshotHours: STALE_SNAPSHOT_HOURS },
+    }
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     res.setHeader('x-request-id', randomBytes(8).toString('hex'))
+    // Strip the deployment base prefix so one dist works loopback AND behind
+    // the /aby-panel/ reverse proxy (assets resolve against the same prefix).
+    let rawUrl = req.url ?? '/'
+    const base = this.config.basePath.replace(/\/+$/, '')
+    if (base) {
+      if (rawUrl === base) rawUrl = `${base}/`
+      else if (rawUrl.startsWith(`${base}/`)) rawUrl = rawUrl.slice(base.length)
+    }
+    if (base && process.env.ABY_DEBUG) console.log('[panel] strip', req.url, '->', rawUrl)
     try {
-      const url = new URL(req.url ?? '/', this.origin || `http://${this.config.bind}`)
+      const url = new URL(rawUrl, this.origin || `http://${this.config.bind}`)
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
         return this.serveIndex(res)
       }
@@ -99,7 +193,7 @@ export class PanelServer {
         return this.serveStatic(url.pathname, res)
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        return json(res, 200, { ok: true, version: '0.1.0', activeRuns: this.runtime.listRuns(100).length })
+        return json(res, 200, this.healthReport())
       }
       if (req.method === 'POST' && url.pathname === '/api/session') {
         if (!this.hostAllowed(req) || !this.siteAllowed(req) || !this.originAllowed(req, true) || !this.requestHeader(req)) {
@@ -180,6 +274,10 @@ export class PanelServer {
         return json(res, 200, { ok: true, data: this.scheduler.create({ at: body.at, date: body.date as never, seed: body.seed, agentCount: body.agentCount, label: body.label, refresh: body.refresh }) })
       }
     }
+    if (req.method === 'GET' && path === '/api/impact') {
+      const date = url.searchParams.get('date') ?? undefined
+      return json(res, 200, { ok: true, data: this.runtime.getImpactCalibration(date as never) })
+    }
     const scheduleMatch = /^\/api\/schedules\/([^/]+)$/.exec(path)
     if (scheduleMatch) {
       if (!this.scheduler) return json(res, 404, { ok: false, error: { code: 'scheduler-unavailable', message: '定时任务未启用' } })
@@ -216,6 +314,24 @@ export class PanelServer {
     if (req.method === 'GET' && action === 'series') {
       return json(res, 200, { ok: true, data: this.runtime.getSeries(runId!, url.searchParams.get('branch') ?? 'baseline') })
     }
+    if (req.method === 'GET' && action === 'factor-lanes') {
+      return json(res, 200, { ok: true, data: this.runtime.getFactorLanes(runId!, url.searchParams.get('branch') ?? 'baseline') })
+    }
+    if (req.method === 'GET' && action === 'flow-series') {
+      return json(res, 200, { ok: true, data: this.runtime.getFlowSeries(runId!, url.searchParams.get('branch') ?? 'baseline') })
+    }
+    if (req.method === 'GET' && action === 'intent') {
+      return json(res, 200, { ok: true, data: this.runtime.getIntent(runId!, url.searchParams.get('branch') ?? 'baseline') })
+    }
+    if (req.method === 'GET' && action === 'preopen') {
+      return json(res, 200, { ok: true, data: this.runtime.getPreopenForecast(runId!) })
+    }
+    if (req.method === 'GET' && action === 'belief-curve') {
+      return json(res, 200, { ok: true, data: this.runtime.getBeliefCurve(runId!, url.searchParams.get('branch') ?? 'baseline') })
+    }
+    if (req.method === 'GET' && action === 'review-gap') {
+      return json(res, 200, { ok: true, data: this.runtime.getReviewGap(runId!, url.searchParams.get('branch') ?? 'baseline') })
+    }
     if (req.method === 'GET' && action === 'decisions') {
       return json(res, 200, { ok: true, data: this.runtime.getDecisions(runId!, url.searchParams.get('branch') ?? 'baseline', Number(url.searchParams.get('limit') ?? 60)) })
     }
@@ -233,6 +349,11 @@ export class PanelServer {
     if (req.method === 'POST' && action === 'sentiment') {
       const body = await readJson<InjectionRequest>(req)
       const result = await this.runtime.setSentiment(runId!, body)
+      return json(res, 200, { ok: true, data: result })
+    }
+    if (req.method === 'POST' && action === 'parameters') {
+      const body = await readJson<InjectionRequest>(req)
+      const result = await this.runtime.setStructuralParameter(runId!, body)
       return json(res, 200, { ok: true, data: result })
     }
     if (req.method === 'DELETE' && action === 'branches' && sub) {

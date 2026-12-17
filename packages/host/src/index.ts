@@ -25,6 +25,8 @@ export interface SandboxPluginConfig {
   llmProvider?: string
   llmModel?: string
   llmMaxTokens?: number
+  /** Wall-clock budget per LLM decide call; timeouts degrade the agent to rules. */
+  llmDecideTimeoutMs?: number
   llmCachePath?: string
   socialGraph?: boolean
   closingAuction?: boolean
@@ -83,7 +85,7 @@ export async function apply(ctx: Context, config: SandboxPluginConfig = {}): Pro
     () => new Date(),
     refresher,
   )
-  const panel = new PanelServer(runtime, { ...config.panel, scheduler })
+  const panel = new PanelServer(runtime, { basePath: '/aby-panel/', ...config.panel, scheduler })
   await panel.start()
   const stopScheduler = scheduler.start()
   const disposers = registerSandboxTools(ctx, panel)
@@ -105,6 +107,7 @@ export async function apply(ctx: Context, config: SandboxPluginConfig = {}): Pro
         provider: config.llmProvider,
         model: config.llmModel,
         maxTokens: config.llmMaxTokens,
+        decideTimeoutMs: config.llmDecideTimeoutMs,
       }))
       const probe = new DshDirectionProbe({
         llm: llmCtx.llm,

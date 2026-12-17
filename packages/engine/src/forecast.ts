@@ -23,6 +23,12 @@ export interface ScenarioBands {
   daily: number[]
   /** The same paths carried forward; empty when `sessions` is below 2. */
   fiveDay: number[]
+  /**
+   * DS-1: the sampled intraday paths behind `daily` — one cumulative-return
+   * array per iteration, aligned to the bar grid (the auction gap at index 0
+   * is sliced off, so entry t ↔ bar t).
+   */
+  dailyPaths: number[][]
 }
 
 /**
@@ -44,19 +50,26 @@ export function sampleScenarioBands(input: ScenarioBandInput): ScenarioBands {
   const pool = input.intradayReturns.filter((value) => Number.isFinite(value))
   const iterations = input.iterations ?? FORECAST_ITERATIONS
   const sessions = Math.max(1, input.sessions ?? 1)
-  const bands: ScenarioBands = { daily: [], fiveDay: [] }
+  const bands: ScenarioBands = { daily: [], fiveDay: [], dailyPaths: [] }
   if (pool.length === 0 || iterations <= 0) return bands
   const logMean = pool.reduce((sum, value) => sum + Math.log1p(Math.max(value, -0.999)), 0) / pool.length
   const driftless = pool.map((value) => Math.expm1(Math.log1p(Math.max(value, -0.999)) - logMean))
   const rng = new Rng(deriveSeed(input.seedBase, 'forecast-scenario'))
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     let acc = 1
+    const path: number[] = []
     for (let session = 0; session < sessions; session += 1) {
       const draws = session === 0 ? pool : driftless
       for (let index = 0; index < draws.length; index += 1) {
         acc *= 1 + draws[Math.floor(rng.next() * draws.length)]! + rng.normal() * input.tickVol
+        if (session === 0) path.push(round8(acc - 1))
       }
-      if (session === 0) bands.daily.push(round8(acc - 1))
+      if (session === 0) {
+        bands.daily.push(round8(acc - 1))
+        // Index 0 is the auction gap (no corresponding real bar): slice it off
+        // so the path lands on the 48-bar grid directly.
+        bands.dailyPaths.push(path.slice(1))
+      }
     }
     if (sessions > 1) bands.fiveDay.push(round8(acc - 1))
   }

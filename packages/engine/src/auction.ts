@@ -1,6 +1,7 @@
 import type { Agent, Fill, MarketTick, OrderIntent, Rejection, TradingDay } from '@aby/contracts'
 import { applyFill, cashOf, feeBreakdown, roundPrice, sellableOf, tickSizeFor, validateOrder } from './constraints.ts'
 import type { MarketLimits } from './pricing.ts'
+import { instrumentSpec } from './instrument.ts'
 
 export interface AuctionCandidate {
   price: number
@@ -98,6 +99,16 @@ export interface ClosingAuctionInput {
   limits: MarketLimits
   tickIndex: number
   tradingDay: TradingDay
+  /**
+   * T2.3: reference price the book clears around. Defaults to the previous
+   * price (historical behaviour). The OPENING call auction passes the
+   * prior close marked by the estimated overnight gap, which is the only way an
+   * overnight gap can be expressed: the auction still discovers one clearing
+   * price from the book, it just starts from an information-updated level
+   * instead of the previous close. E-03 invariants unchanged — a single
+   * clearing price, and unfilled residual still carries to the next tick.
+   */
+  referencePrice?: number
 }
 
 export interface ClosingAuctionOutput {
@@ -125,7 +136,8 @@ export function executeClosingAuction(input: ClosingAuctionInput): ClosingAuctio
     if (rejection) rejections.push(rejection)
     else eligible.push(order)
   }
-  const auction = runAuction(eligible, input.market.last, input.limits, input.market.symbol)
+  const reference = input.referencePrice !== undefined && Number.isFinite(input.referencePrice) ? input.referencePrice : input.market.last
+  const auction = runAuction(eligible, reference, input.limits, input.market.symbol)
   const fills: Fill[] = []
   let buyVolume = 0
   let sellVolume = 0
@@ -141,7 +153,7 @@ export function executeClosingAuction(input: ClosingAuctionInput): ClosingAuctio
     if (qty <= 0) continue
     if (allocation.order.side === 'sell') qty = Math.min(qty, sellableOf(agent))
     if (qty <= 0) continue
-    const notional = Math.round(auction.price * qty * 100)
+    const notional = Math.round(auction.price * qty * instrumentSpec(allocation.order.symbol).multiplier)
     if (allocation.order.side === 'buy' && notional + feeBreakdown('buy', notional, allocation.order.symbol).total > cashOf(agent)) {
       rejections.push({ orderId: key, code: 'insufficient_cash', detail: '竞价成交时现金不足' })
       continue

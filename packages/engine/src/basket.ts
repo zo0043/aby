@@ -15,6 +15,8 @@ export interface BasketNav {
 export interface ArbitragePlan {
   side: 'buy_etf' | 'sell_etf' | 'none'
   premium: number
+  /** DS-8 S2: what actually gated this plan (premium is mechanical when no basket). */
+  trigger: 'premium' | 'basis'
   units: number
   requestedUnits: number
   notionalCents: number
@@ -75,15 +77,26 @@ export function planArbitrage(input: {
   threshold?: number
   t0?: boolean
   etfHoldings?: number
+  /**
+   * DS-8 S2: synthetic futures basis (futures/spot - 1). When supplied it drives
+   * the trigger, because the ETF premium is mechanically ~0 inside this sandbox.
+   * Rich futures (basis > threshold) means the ETF leg is the cheap one: buy ETF.
+   */
+  basis?: number
 }): ArbitragePlan {
   const threshold = input.threshold ?? 0.003
   const premium = premiumOf(input.etfPrice, input.nav)
-  if (Math.abs(premium) <= threshold) {
-    return { side: 'none', premium, units: 0, requestedUnits: 0, notionalCents: 0, partial: false, constrainedBy: 'threshold' }
+  const trigger: 'premium' | 'basis' = input.basis === undefined ? 'premium' : 'basis'
+  const signal = input.basis ?? premium
+  if (Math.abs(signal) <= threshold) {
+    return { side: 'none', premium, trigger, units: 0, requestedUnits: 0, notionalCents: 0, partial: false, constrainedBy: 'threshold' }
   }
-  const side = premium < 0 ? 'buy_etf' : 'sell_etf'
+  // basis > 0 (futures rich) => ETF leg is cheap => buy ETF; premium < 0 => buy ETF.
+  const side = trigger === 'basis'
+    ? (signal > 0 ? 'buy_etf' : 'sell_etf')
+    : (signal < 0 ? 'buy_etf' : 'sell_etf')
   if (side === 'sell_etf' && input.t0 === false) {
-    return { side, premium, units: 0, requestedUnits: 0, notionalCents: 0, partial: false, constrainedBy: 't0' }
+    return { side, premium, trigger, units: 0, requestedUnits: 0, notionalCents: 0, partial: false, constrainedBy: 't0' }
   }
   const requestedUnits = Math.max(0, Math.floor(input.maxUnits))
   const costPerUnitCents = Math.max(1, Math.round(input.nav * 100))
@@ -102,6 +115,7 @@ export function planArbitrage(input: {
   return {
     side,
     premium,
+    trigger,
     units,
     requestedUnits,
     notionalCents: side === 'buy_etf' ? units * costPerUnitCents : units * Math.round(input.etfPrice * 100),

@@ -2,6 +2,7 @@ import type {
   AgentRole,
   Branch,
   DataCategory,
+  DecisionRecord,
   Forecast,
   Instant,
   MarketTick,
@@ -10,6 +11,7 @@ import type {
   Score,
   Session,
   States,
+  StructuralParameters,
   TradingDay,
 } from './types.ts'
 
@@ -74,6 +76,9 @@ export interface StateView {
   session: Session
   date: TradingDay
   market: MarketTick
+  /** DS-8 S2 synthetic futures reference state. */
+  basis?: import('./types.ts').BasisState
+  futures?: MarketTick
   agents: AgentSummary[]
   flows: CohortFlow[]
   news: Array<{ newsId: string; title: string; tone: number | null; availableAt: string; audience?: string; publishedAt?: string; sourceName?: string; sourceMark?: string; toneDerived?: boolean }>
@@ -82,6 +87,8 @@ export interface StateView {
   score?: Score
   branches: BranchView[]
   processMetrics: ProcessMetrics
+  /** DS-7: effective structural parameters at the selected tick. */
+  structural?: StructuralParameters
   missing: DataCategory[]
   social?: SocialView
   basket?: BasketView
@@ -151,6 +158,9 @@ export interface InjectionRequest {
   tone?: number
   audience?: 'all' | 'retail' | 'institution' | 'northbound'
   temperature?: number
+  /** DS-7: structural parameter intervention. */
+  parameter?: keyof StructuralParameters
+  value?: number
 }
 export interface InjectionResult {
   runId: string
@@ -159,6 +169,25 @@ export interface InjectionResult {
   baselinePreserved: true
   scored: false
 }
+export interface FactorLaneView {
+  runId: string
+  date: TradingDay
+  sourceMark: 'real' | 'proxy' | 'simulated'
+  points: Array<{
+    tick: number
+    at: string
+    etfReturn: number
+    lanes: Array<{
+      laneId: 'large_value' | 'large_growth' | 'mid_small' | 'residual'
+      exposure: number
+      flowCents: number
+      returnTick: number
+      returnToday: number
+      calibration: { sourceMark: 'real' | 'proxy' | 'simulated'; asOf: string | null; beta: number; residualVol: number }
+    }>
+  }>
+}
+
 export interface ScoreView {
   score: Score
   caveats: string[]
@@ -186,19 +215,40 @@ export interface AuditView {
     degraded: number
     inputTokens: number
     outputTokens: number
+    analysisCalls?: number
+    analysisCacheHits?: number
+    analysisDegraded?: number
   }
   eventLogHash: string
   stateHash: string
   generatedAt: string
 }
 export interface LeakageProbeResult {
+  /** Scored days only: truth days inside the flat band are excluded (see `excludedFlatDays`). */
   days: number
   hits: number
   hitRate: number
+  /**
+   * One-sided upper-tail p-value under H0 `p = 0.5` — the statistic the verdict
+   * and `minimumDetectableHitRate` use (T0.1). Below `minimumDaysForVerdict` a
+   * non-significant result is `insufficient-evidence`, never `low-risk`.
+   */
   pValue: number
   ci: [number, number]
   conclusion: 'low-risk' | 'leakage-risk' | 'insufficient-evidence'
   details: Array<{ date: TradingDay; guess: 'up' | 'down'; truth: 'up' | 'down'; hit: boolean }>
+  /** Design floor: smallest hit rate clearing alpha at this n. 1 means even a perfect record could not. */
+  minimumDetectableHitRate?: number
+  /** The same floor in hits; absent when even a perfect record cannot clear alpha. */
+  minimumDetectableHits?: number
+  /** Scored days required before `low-risk` is allowed at all (policy floor, T0.1). */
+  minimumDaysForVerdict?: number
+  /** Truth days excluded because the realized move was inside the flat band (not misses). */
+  excludedFlatDays?: number
+  /** Truth days presented before flat exclusion (`days + excludedFlatDays`). */
+  observedDays?: number
+  /** Two-sided p-value, kept for callers that want it; the verdict does not use it. */
+  pValueTwoSided?: number
 }
 export interface HealthView {
   ok: boolean
@@ -232,6 +282,7 @@ export interface DecisionView {
   factors: string[]
   packetHash?: string
   llm?: { model: string; degraded: boolean }
+  analysis?: DecisionRecord['analysis']
   filled?: boolean
   contributions?: Record<string, number>
   intentAction?: 'buy' | 'sell' | 'hold'

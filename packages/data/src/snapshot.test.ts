@@ -63,6 +63,92 @@ describe('snapshot pipeline', () => {
     expect(() => snapshot.readVisible(visible, '2026-01-06T10:30:00+08:00')).toThrow(FutureDataError)
   })
 
+  it('accepts equal instants despite offsets and rejects the next millisecond', () => {
+    const snapshot = createMarketSnapshot(makeFixtureBundle())
+    const asOf = '2026-01-06T10:00:00+08:00'
+    const atCut = { availableAt: '2026-01-06T11:00:00+09:00' }
+    expect(snapshot.readVisible(atCut, asOf)).toBe(atCut)
+    expect(() => snapshot.readVisible({ availableAt: '2026-01-06T02:00:00.001Z' }, asOf))
+      .toThrow(FutureDataError)
+  })
+
+  it('filters mixed-offset baseline bars, daily rows, news and reference snapshots by instant', () => {
+    const bundle = makeFixtureBundle()
+    const equal = '2026-01-06T11:00:00+09:00'
+    const future = '2026-01-06T02:01:00Z'
+    const asOf = '2026-01-06T10:00:00+08:00'
+    const visibleBar = { ...bundle.baselineBars[0]!, availableAt: equal, close: 4.1 }
+    const futureBar = { ...bundle.baselineBars[1]!, availableAt: future, close: 4.2 }
+    const visibleDaily = { ...bundle.baselineDaily[0]!, availableAt: equal, close: 4.3 }
+    const futureDaily = { ...bundle.baselineDaily[0]!, availableAt: future, close: 4.4 }
+    const visibleNews = { ...bundle.news[0]!, availableAt: equal }
+    const futureNews = { ...bundle.news[1]!, availableAt: future }
+    const pcf = { ...bundle.pcf!, asOf: equal }
+    const nav = { ...bundle.nav!, asOf: future }
+    const style = {
+      laneId: 'large_value' as const, tradeDate: '2026-01-05', indexCode: 'test',
+      indexName: 'fixture', close: 1, returnPct: 0, sourceMark: 'simulated' as const, availableAt: equal,
+    }
+
+    const mixed = {
+      ...bundle,
+      baselineBars: [visibleBar, futureBar],
+      baselineDaily: [visibleDaily, futureDaily],
+      news: [visibleNews, futureNews],
+      pcf, nav, styleLanes: [style, { ...style, availableAt: future }],
+    }
+    const view = createMarketSnapshot(mixed).slice(asOf, 0)
+    expect(view.bars5m).toMatchObject({ status: 'present', value: [visibleBar], availableAt: equal })
+    expect(view.priorClose).toBe(4.1)
+    expect(view.news).toEqual([visibleNews])
+    expect(view.pcf).toMatchObject({ status: 'present', value: pcf })
+    expect(view.nav).toBeUndefined()
+    expect(view.styleLanes).toMatchObject({ status: 'present', value: [style] })
+    expect(createMarketSnapshot({ ...mixed, baselineBars: [] }).slice(asOf, 0).priorClose).toBe(4.3)
+  })
+
+  it('selects the latest stream records by instant and audits only visible entries', () => {
+    const bundle = makeFixtureBundle()
+    const asOf = '2026-01-06T10:00:00+08:00'
+    const newest = '2026-01-06T02:00:00Z'
+    const earlier = '2026-01-06T09:55:00+08:00'
+    const future = '2026-01-06T12:00:00+09:00'
+    const social = { ...bundle.social[0]!, asOf: newest }
+    const fundFlow = { ...bundle.fundFlow[0]!, asOf: newest }
+    const holdings = { ...bundle.holdings[0]!, asOf: newest }
+    const mixed = {
+      ...bundle,
+      news: [{ ...bundle.news[0]!, availableAt: earlier }],
+      social: [{ ...social, asOf: future }, social, { ...social, asOf: earlier }],
+      fundFlow: [{ ...fundFlow, asOf: future }, fundFlow, { ...fundFlow, asOf: earlier }],
+      holdings: [holdings, { ...holdings, asOf: earlier }],
+    }
+    const snapshot = createMarketSnapshot(mixed)
+    for (const cutoff of [asOf, newest]) {
+      const view = snapshot.slice(cutoff, 0)
+      expect(view.social).toMatchObject({ status: 'present', value: social })
+      expect(view.fundFlow).toMatchObject({ status: 'present', value: fundFlow })
+      expect(view.holdings).toMatchObject({ status: 'present', value: holdings })
+      expect(view.audit).toEqual({ newestAvailableAt: newest, rejectedFutureRecords: 2 })
+    }
+    expect(snapshot.slice('2026-01-06T09:54:59+08:00', 0).audit)
+      .toEqual({ newestAvailableAt: null, rejectedFutureRecords: 9 })
+  })
+
+  it('does not treat an unparseable or offset-free record as visible', () => {
+    const bundle = makeFixtureBundle()
+    const bad = [
+      { ...bundle.news[0]!, availableAt: '2026-01-06T01:00:00' },
+      { ...bundle.news[1]!, availableAt: '2026-01-06T01:00:00+99:00' },
+    ]
+    const snapshot = createMarketSnapshot({ ...bundle, news: bad, social: [], fundFlow: [] })
+    const asOf = '2026-01-06T10:00:00+08:00'
+    for (const record of bad) expect(() => snapshot.readVisible(record, asOf)).toThrow(FutureDataError)
+    expect(snapshot.slice(asOf, 0).news).toEqual([])
+    expect(snapshot.slice(asOf, 0).audit.newestAvailableAt).toBeNull()
+    expect(snapshot.slice('2026-01-06T10:00:00', 0).bars5m.status).toBe('missing')
+  })
+
   it('does not fabricate a prior close when the baseline is empty', () => {
     const bundle = makeFixtureBundle()
     const snapshot = createMarketSnapshot({ ...bundle, baselineBars: [], baselineDaily: [] })

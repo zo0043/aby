@@ -1,6 +1,7 @@
 import type {
   Agent,
   Bar,
+  BasisState,
   Branch,
   Checkpoint,
   EngineEvent,
@@ -23,6 +24,7 @@ import type {
   Scenario,
   Score,
   Session,
+  StructuralParameters,
   TickIndex,
   TradingDay,
 } from '@aby/contracts'
@@ -42,21 +44,28 @@ import {
 import { executeClosingAuction } from './auction.ts'
 import { averageSealed, evaluateSeal, SealQueue } from './sealQueue.ts'
 import { buildInformationPacket, aggregateTone, audienceMatches } from './information.ts'
-import { decideWithLlm, LlmInvalidOutputError, type LlmCacheStore } from './llm.ts'
+import { analyzeWithLlm, LlmInvalidOutputError, type LlmCacheStore } from './llm.ts'
 import { executeOrders } from './matching.ts'
 import { computeProcessMetrics, explainProcessDistortion } from './metrics.ts'
-import { advanceMarket, createInitialMarket, estimateBaselineVol, estimateDepth, recentVolatility, type MarketLimits } from './pricing.ts'
+import { planPressureSale, pressureEquity } from './pressure.ts'
+import { applyStructuralParameter, DEFAULT_STRUCTURAL_PARAMETERS, isStructuralParameter } from './structural.ts'
+import { instrumentSpec } from './instrument.ts'
+import { shortCapacityFor } from './constraints.ts'
+import { advanceBasis, DEFAULT_BASIS_STATE, futuresPrice } from './basis.ts'
+import { advanceMarket, createInitialMarket, estimateBaselineVol, estimateDepth, estimateOvernightGap, openingReferencePrice, recentVolatility, tickTargetVol, volRegimeMultiplier, type MarketLimits } from './pricing.ts'
+import { calibrateImpact, structuralWithImpactSource } from './impact.ts'
 import {
   decideQty,
   participationFactor,
   scoreActions,
+  targetWeightFor,
   updateBehaviorStage,
   updateRedemptionPressure,
   updatePsychology,
 } from './psychology.ts'
 import { deriveSeed, Rng } from './rng.ts'
 import { sampleScenarioBands, tickReturns } from './forecast.ts'
-import { makeForecast, realizedReturn, scoreForecast } from './scoring.ts'
+import { makeForecast, realizedPath, realizedReturn, scoreForecast } from './scoring.ts'
 import {
   actionsFromFills,
   buildSocialGraph,
@@ -69,14 +78,14 @@ import {
   type SocialGraph,
 } from './social.ts'
 import { applyArbOrderSide, computeIndex, computeNav, planArbitrage } from './basket.ts'
+import { planStateSupport, type StatePlayerState } from './statePlayer.ts'
 import { timelineFor, type TickSpec } from './time.ts'
 
-export interface RunScenarioInput {
+export interface ScenarioPredictionInput {
   runId?: string
   scenario: Scenario
   snapshot: MarketSnapshot
   agents?: Agent[]
-  sealedBars?: Bar[]
   llm?: LlmClient
   llmCache?: LlmCacheStore
   forkFrom?: Checkpoint
@@ -86,10 +95,20 @@ export interface RunScenarioInput {
   onCheckpoint?: (checkpoint: Checkpoint, events: EngineEvent[]) => void
   checkpointEveryTick?: boolean
   startSeq?: number
+  reuseLlm?: boolean
+}
+
+export interface SettlementInput {
+  sealedBars?: Bar[]
   historyReturns?: number[]
   priorReturn?: number
   fiveDayReturn?: number
-  reuseLlm?: boolean
+}
+
+export interface RunScenarioInput extends ScenarioPredictionInput, SettlementInput {}
+
+export type ScenarioPrediction = Omit<RunResult, 'score'> & {
+  processDistortion: Score['processDistortion']
 }
 
 interface CohortFlow {
@@ -111,8 +130,13 @@ interface SimulationState {
   averageSealed: number
   basket?: BasketState
   llmMetrics: LlmMetrics
+  statePlayerStates: Map<string, StatePlayerState>
   maxCascadeDepth: number
   pendingOrders: OrderIntent[]
+  structural: StructuralParameters
+  basis: BasisState
+  futures: MarketTick
+  futuresLimits: MarketLimits
 }
 
 interface BasketState {
@@ -169,6 +193,10 @@ export function baselineBarsOf(snapshot: MarketSnapshot): Bar[] {
 }
 
 export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
+  return settlePrediction(await predictScenario(input), input)
+}
+
+export async function predictScenario(input: ScenarioPredictionInput): Promise<ScenarioPrediction> {
   const { scenario, snapshot } = input
   const branch: Branch = input.branch ?? {
     branchId: 'baseline',
@@ -182,8 +210,29 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
   const baselineBars = baselineBarsOf(snapshot)
   const priorClose = priorCloseOf(snapshot)
   const limits = limitPrices(priorClose, '510300')
+  // T2.3: overnight gap from the T-1 close-to-open information set only
+  // (prior-session bars + a seed derived from this run). The opening call
+  // auction clears around this level, so the gap is a consequence of
+  // information the engine could have had before the open — never of T-day data.
+  const overnightGap = estimateOvernightGap({
+    priorClose,
+    baselineBars,
+    seed: deriveSeed(scenario.seed, scenario.tradingDay, 'overnight-gap'),
+  })
+  const openingReference = openingReferencePrice(priorClose, overnightGap.gap, limits)
   const baselineVol = estimateBaselineVol(baselineBars)
+  // T0.4: the calibrated coefficient comes from a within-day-demeaned
+  // √-impact elasticity when that estimate is valid; otherwise the documented
+  // DEFAULT constant is used. `impactSource` records which path ran so run
+  // artifacts can never present the constant as a measurement. The retired
+  // mean|r|/σ "lambda" is NOT an input (see impact.ts degeneracy proof).
+  const impactCalibration = calibrateImpact(baselineBars, snapshot.manifest.baselineTradeDate, baselineVol)
+  const calibratedImpactCoefficient = impactCalibration.coefficient
   const depth = estimateDepth(baselineBars)
+  // T2.1: day-level vol-of-vol draw, once per run from the run's own seed. It
+  // reads (scenario seed, trading day) only — never the sealed T-day bars — so
+  // the volatility target stays a genuine as-of forecast plus state.
+  const volRegime = volRegimeMultiplier(deriveSeed(scenario.seed, scenario.tradingDay, 'vol-regime'))
   const baselineVolume = baselineBars.reduce((sum, bar) => sum + bar.volume, 0)
   const agents = input.agents
     ? structuredClone(input.agents)
@@ -192,6 +241,7 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
         baselineDay: snapshot.manifest.baselineTradeDate,
         seed: scenario.seed,
         agentCount: scenario.options.maxAgents > 0 ? scenario.options.maxAgents : 30,
+        futuresBook: scenario.options.futuresBook === true,
       })
   const timeline = timelineFor(scenario.tradingDay, scenario.tickMinutes, { closingAuction: scenario.options.closingAuction })
     .filter((tick) => !input.forkFrom || tick.tickIndex > input.forkFrom.tickIndex)
@@ -218,6 +268,12 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     }]),
   )
   const basket = createBasket(openingView, input.forkFrom)
+  const basis: BasisState = input.forkFrom?.basis ? { ...input.forkFrom.basis } : { ...DEFAULT_BASIS_STATE }
+  const initialFuturesPrice = futuresPrice(priorClose, basis.basis)
+  const futuresLimits = limitPrices(initialFuturesPrice, 'IF')
+  const futures: MarketTick = input.forkFrom?.futures
+    ? structuredClone(input.forkFrom.futures)
+    : createInitialMarket('IF', initialFuturesPrice, futuresLimits, snapshot.manifest.baselineAsOf)
   const state: SimulationState = {
     agents: input.forkFrom ? structuredClone(input.forkFrom.agents) : agents,
     market: startMarket,
@@ -232,8 +288,18 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     averageSealed: input.forkFrom?.averageSealed ?? input.forkFrom?.market.sealedVolume ?? 0,
     basket,
     llmMetrics: { calls: 0, cacheHits: 0, degraded: 0, inputTokens: 0, outputTokens: 0 },
+    statePlayerStates: new Map<string, StatePlayerState>(),
     maxCascadeDepth: input.forkFrom?.maxCascadeDepth ?? 0,
     pendingOrders: input.forkFrom?.pendingOrders ?? [],
+    structural: input.forkFrom?.structural
+      ? { ...input.forkFrom.structural }
+      : structuralWithImpactSource(DEFAULT_STRUCTURAL_PARAMETERS, {
+        coefficient: calibratedImpactCoefficient,
+        source: impactCalibration.source,
+      }),
+    basis,
+    futures,
+    futuresLimits,
   }
   const socialGraph: SocialGraph | undefined = scenario.options.socialGraph ? buildSocialGraph(state.agents) : undefined
   const checkpoints: Checkpoint[] = []
@@ -251,7 +317,35 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
   for (const tick of timeline) {
     throwIfAborted(input.signal)
     const view = snapshot.slice(tick.asOf, tick.tickIndex)
+    // DS-8 S2: advance the synthetic basis BEFORE decisions, then publish the
+    // futures quote, so the stat-arb seat sees this tick's basis rather than the
+    // previous one (a one-tick lag kept it permanently inside the trigger band).
+    state.basis = advanceBasis(state.basis, new Rng(deriveSeed(scenario.seed, scenario.tradingDay, 'basis', tick.tickIndex)))
+    const liveFuturesPrice = roundPrice(futuresPrice(state.market.last, state.basis.basis), 'IF')
+    state.futuresLimits = limitPrices(state.market.last * 1000, 'IF')
+    state.futures = {
+      ...state.futures,
+      tickIndex: tick.tickIndex,
+      asOf: tick.asOf,
+      last: liveFuturesPrice,
+      open: state.futures.last,
+      high: Math.max(state.futures.last, liveFuturesPrice),
+      low: Math.min(state.futures.last, liveFuturesPrice),
+      limitState: 'none',
+      iopv: state.market.last * 1000,
+      premium: state.basis.basis,
+    }
     const tickInterventions = interventions.filter((item) => item.at === tick.tickIndex)
+    // DS-7: structural interventions take effect before this tick's decisions.
+    for (const intervention of tickInterventions) {
+      if (intervention.kind !== 'parameters') continue
+      const name = intervention.payload.parameter
+      const value = intervention.payload.value
+      if (!name || !isStructuralParameter(name) || value === undefined) {
+        throw new Error(`invalid structural intervention ${intervention.interventionId}`)
+      }
+      state.structural = applyStructuralParameter(state.structural, name, value)
+    }
     const extraNews = buildInterventionNews(tickInterventions, tick.asOf, tick.tickIndex)
     if (socialGraph) refreshSocialStress(socialGraph, state.agents)
     const toneMap = socialGraph && scenario.options.contagion ? propagateTone(socialGraph, state.agents) : undefined
@@ -269,6 +363,7 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     const decisions: Array<{ agent: Agent; decision: import('@aby/contracts').DecisionRecord }> = []
 
     for (const agent of state.agents) {
+      if (agent.profile.role === 'state_stabilizer') continue
       throwIfAborted(input.signal)
       const temperature = interventionTemperatureFor(scenario, interventions, tick.tickIndex, agent.profile.cohort)
       const packet = buildInformationPacket(agent, {
@@ -290,8 +385,8 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
         ? { buy: social.peerBuy, sell: social.peerSell }
         : peerSignal(state.lastCohortFlow, agent.profile.cohort, scenario.options.contagion)
       const mtm = markToMarket(agent, state.market.last)
-      updateRedemptionPressure(agent, mtm.pnlRatio, peerPnl(agent))
-      updateBehaviorStage(agent, state.market.last, tick.tickIndex)
+      updateRedemptionPressure(agent, mtm.pnlRatio, peerPnl(agent), state.structural.redemptionSensitivity)
+      updateBehaviorStage(agent, state.market.last, tick.tickIndex, state.structural)
       const dayStartEquity = Math.max(1, agent.state.portfolio.dayStartEquity ?? agent.profile.initialCash)
       const realizedLoss = clamp(-agent.state.portfolio.realizedPnlDay / dayStartEquity, 0, 1)
       const update = updatePsychology(agent, {
@@ -332,6 +427,7 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
         scenario,
         branchId,
         signal: input.signal,
+        onEvent: input.onEvent,
         temperature,
         tickMinutes: scenario.tickMinutes,
         maxQty: Math.floor(depth / 8 / 100) * 100,
@@ -379,6 +475,9 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
           threshold: 0.0015,
           t0: true,
           etfHoldings: holdings,
+          // DS-8 S2: the basket premium is mechanically ~0 here, so the futures
+          // basis is the only non-degenerate arbitrage trigger.
+          basis: state.basis.basis,
         })
         const side = applyArbOrderSide(plan)
         const qty = Math.floor(plan.units / 100) * 100
@@ -389,11 +488,15 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
             tickIndex: tick.tickIndex,
             action: side,
             qty,
-            reason: `ETF 套利：溢价 ${(plan.premium * 100).toFixed(2)}%，${side === 'buy' ? '买入折价 ETF' : '卖出溢价 ETF'}`,
+            reason: plan.trigger === 'basis'
+              ? `期现套利：基差 ${(state.basis.basis * 10000).toFixed(1)}bp，${side === 'buy' ? '买入 ETF 腿' : '卖出 ETF 腿'}`
+              : `ETF 套利：溢价 ${(plan.premium * 100).toFixed(2)}%，${side === 'buy' ? '买入折价 ETF' : '卖出溢价 ETF'}`,
             confidence: 0.7,
             factors: ['arbitrage', plan.constrainedBy],
             orderIds: [],
-            contributions: { 'etf-premium': side === 'buy' ? -plan.premium : plan.premium },
+            contributions: plan.trigger === 'basis'
+              ? { basis: side === 'buy' ? state.basis.basis : -state.basis.basis }
+              : { 'etf-premium': side === 'buy' ? -plan.premium : plan.premium },
             intentAction: side,
             intentQty: plan.units,
             constraints: plan.constrainedBy === 'none' ? [] : [`arb-${plan.constrainedBy}`],
@@ -422,6 +525,52 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
       }
     }
 
+    if (scenario.options.arbT0) {
+      const stabilizer = state.agents.find((agent) => agent.profile.role === 'state_stabilizer')
+      if (stabilizer) {
+        const price = state.market.last
+        const cash = cashOf(stabilizer)
+        const holdings = sellableOf(stabilizer)
+        const state0 = state.statePlayerStates.get(stabilizer.profile.agentId)
+          ?? { deployedToday: 0, declineRun: 0, active: false }
+        const decision = planStateSupport({
+          agent: stabilizer,
+          market: state.market,
+          priorClose,
+          state: state0,
+          config: { dailyBudgetFraction: state.structural.stateSupportBudgetFraction },
+          cash,
+          sellable: holdings,
+          rng: () => new Rng(deriveSeed(scenario.seed, scenario.tradingDay, stabilizer.profile.agentId, tick.tickIndex, 'state-player', 'rng')).normal(),
+        })
+        state.statePlayerStates.set(stabilizer.profile.agentId, state0)
+        if (decision.action !== 'hold' && decision.qty > 0) {
+          const auction = tick.session === 'call_auction' || tick.session === 'close_auction'
+          const order: OrderIntent = {
+            orderId: `state-ord-${stabilizer.profile.agentId}-${tick.tickIndex}`,
+            agentId: stabilizer.profile.agentId,
+            tickIndex: tick.tickIndex,
+            symbol: '510300',
+            side: decision.action,
+            qty: decision.qty,
+            type: auction ? 'auction' : 'market',
+            limitPrice: auction ? auctionLimitPrice(decision.action, 0.7, state.market.last, state.limits) : undefined,
+            tif: 'day',
+            conviction: decision.confidence,
+            decisionId: `state-${stabilizer.profile.agentId}-${tick.tickIndex}-${state.seq}`,
+          }
+          decision.orderIds = [order.orderId]
+          decision.decisionId = decision.decisionId ?? `state-dec-${stabilizer.profile.agentId}-${tick.tickIndex}-${state.seq}`
+          orders.push(order)
+          stabilizer.state.lastTrade = { tickIndex: tick.tickIndex, side: decision.action }
+          pushEvent(state, branchId, tick, 'decision', { agentId: stabilizer.profile.agentId, decision: { ...decision, contributions: { 'policy-trigger': decision.confidence }, intentAction: decision.action, constraints: [], factors: [decision.trigger] } }, input.onEvent)
+          pushEvent(state, branchId, tick, 'order_intent', { intent: order }, input.onEvent)
+        } else {
+          pushEvent(state, branchId, tick, 'decision', { agentId: stabilizer.profile.agentId, decision: { ...decision, contributions: {}, intentAction: decision.action, constraints: [], factors: [decision.trigger] } }, input.onEvent)
+        }
+      }
+    }
+
     const limitSide = state.market.limitState
     const sealedNow: OrderIntent[] = []
     const regularOrders: OrderIntent[] = []
@@ -440,6 +589,9 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
           limits: state.limits,
           tickIndex: tick.tickIndex,
           tradingDay,
+          // The overnight gap belongs to the OPENING call auction only; the
+          // closing auction clears around the last traded price as before.
+          referencePrice: tick.session === 'call_auction' ? openingReference : undefined,
         })
       : undefined
     const continuousResult = isAuction
@@ -518,7 +670,78 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
       }
     }
     state.averageSealed = averageSealed(state.averageSealed, state.sealQueue.total)
-    const forced = enforceMarginCalls(state, tick, tradingDay, branchId, input.onEvent)
+    // DS-8 S2: the synthetic futures book is matched in its own pass so the ETF
+    // limit/seal/auction machinery stays untouched. Fills only reach seats that
+    // trade IF and never enter the ETF process metrics.
+    const futuresFills: Fill[] = []
+    if (scenario.options.futuresBook === true) {
+      const statArb = state.agents.filter((agent) => agent.profile.role === 'quant_statarb')
+      const pricesBySymbol = { '510300': state.market.last, IF: state.futures.last }
+      const futuresOrders: OrderIntent[] = []
+      for (const agent of statArb) {
+        const equity = portfolioEquity(agent, state.market.last, pricesBySymbol)
+        // The futures leg needs its own margin: the ETF long is not collateral
+        // here, so an over-invested seat simply cannot post the short.
+        const futuresCash = Math.max(0, cashOf(agent) - Math.round(equity * 0.1))
+        const holding = agent.state.portfolio.lots.find((lot) => lot.symbol === 'IF')
+        const long = holding?.sellable ?? 0
+        const shortCap = shortCapacityFor(agent, 'IF', state.futures.last, pricesBySymbol)
+        const capUnits = Math.max(0, Math.floor(Math.min(futuresCash, equity * 0.5) / (state.futures.last * instrumentSpec('IF').multiplier)))
+        const plan = planArbitrage({
+          etfPrice: state.futures.last,
+          nav: state.market.last * 1000,
+          cashCents: futuresCash,
+          creationUnit: 1,
+          maxUnits: capUnits,
+          threshold: 0.002,
+          t0: true,
+          etfHoldings: long,
+          basis: state.basis.basis,
+        })
+        const side = applyArbOrderSide(plan)
+        if (!side) continue
+        // A sell may open a short: planArbitrage only sees long inventory, so it
+        // reports units=0 on the sell side — the short capacity is the real cap.
+        const allowed = side === 'sell' ? long + shortCap : capUnits
+        const requested = side === 'sell' ? (plan.units > 0 ? plan.units : capUnits) : plan.units
+        const qty = Math.min(requested, allowed)
+        if (qty <= 0) continue
+        futuresOrders.push({
+          orderId: `fut-ord-${agent.profile.agentId}-${tick.tickIndex}`,
+          agentId: agent.profile.agentId,
+          tickIndex: tick.tickIndex,
+          symbol: 'IF',
+          side,
+          qty,
+          type: 'market',
+          tif: 'day',
+          conviction: 0.7,
+          decisionId: `fut-${agent.profile.agentId}-${tick.tickIndex}`,
+        })
+      }
+      if (futuresOrders.length > 0) {
+        const futuresMatch = executeOrders({
+          orders: futuresOrders,
+          agents: state.agents,
+          market: state.futures,
+          limits: state.futuresLimits,
+          tickIndex: tick.tickIndex,
+          tradingDay,
+          depthShares: 5_000,
+        })
+        futuresFills.push(...futuresMatch.fills)
+        for (const fill of futuresFills) {
+          pushEvent(state, branchId, tick, 'fill', { fill }, input.onEvent)
+        }
+        state.futures = {
+          ...state.futures,
+          volume: futuresFills.reduce((sum, fill) => sum + fill.qty, 0),
+          amount: futuresFills.reduce((sum, fill) => sum + fill.notional, 0),
+          participants: new Set(futuresFills.map((fill) => fill.agentId)).size,
+        }
+      }
+    }
+    const forced = enforcePressureSales(state, tick, tradingDay, branchId, Math.floor(depth / 8 / 100) * 100, state.structural, input.onEvent)
     tickFills.push(...forced.fills)
     for (const rejection of matching.rejections) {
       pushEvent(state, branchId, tick, 'order_rejected', { rejection }, input.onEvent)
@@ -559,6 +782,7 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
       cascadeDepth: group.cascadeDepth,
     }, input.onEvent)
     const nextMarket = advanceMarket({
+      impactCoefficient: state.structural.impactCoefficient,
       previous: state.market,
       symbol: '510300',
       tickIndex: tick.tickIndex,
@@ -567,11 +791,16 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
       fills: tickFills.map((fill) => ({ qty: fill.qty, notional: fill.notional, agentId: fill.agentId })),
       netImbalance: matching.netImbalance - forced.sellVolume,
       baselineVol,
-      volatility: clamp(0.55 * baselineVol + 0.45 * recentVolatility(state.priceHistory), 0.0004, 0.03),
+      volatility: tickTargetVol(baselineVol, state.priceHistory, volRegime),
+      // T2.2: the same path is the anchor for the transitory (reverting) component.
+      priceHistory: state.priceHistory,
       limits: state.limits,
       rng: new Rng(deriveSeed(scenario.seed, scenario.tradingDay, tick.tickIndex, 'market')),
       depthShares: depth,
       closingAuction: isClosingAuction,
+      // The opening gap is already in the auction reference. Keep the public
+      // print and fills on the same clearing price, even when the book draws
+      // the print away from that reference.
       clearingPrice: matching.clearingPrice,
       priceAdjustment: limitBreakAdjustment,
     })
@@ -594,6 +823,18 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     state.priceHistory.push(nextMarket.last)
     marketTicks.push(nextMarket)
     pushEvent(state, branchId, tick, 'tick', { market: nextMarket }, input.onEvent)
+    // DS-8 S2: mark the futures quote to the new ETF print (basis unchanged).
+    const markedFutures = roundPrice(futuresPrice(nextMarket.last, state.basis.basis), 'IF')
+    state.futuresLimits = limitPrices(nextMarket.last * 1000, 'IF')
+    state.futures = {
+      ...state.futures,
+      high: Math.max(state.futures.high, markedFutures),
+      low: Math.min(state.futures.low, markedFutures),
+      last: markedFutures,
+      iopv: nextMarket.last * 1000,
+      premium: state.basis.basis,
+    }
+    pushEvent(state, branchId, tick, 'basis', { basis: { ...state.basis }, futures: structuredClone(state.futures) }, input.onEvent)
     if (tick.tickIndex === timeline[timeline.length - 1]?.tickIndex) {
       pushEvent(state, branchId, tick, 'close', {
         market: nextMarket,
@@ -646,6 +887,9 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
         basketIndex: state.basket?.indexLevel,
         pendingOrders: state.pendingOrders.map((order) => ({ ...order })),
         maxCascadeDepth: state.maxCascadeDepth,
+        structural: { ...state.structural },
+        basis: { ...state.basis },
+        futures: structuredClone(state.futures),
       }
       checkpoints.push(checkpoint)
       pushEvent(state, branchId, tick, 'checkpoint', { checkpointId, stateHash }, input.onEvent)
@@ -670,19 +914,12 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     returns: [dailyReturn],
     scenarios: bands.daily,
     fiveDayScenarios: bands.fiveDay,
+    paths: bands.dailyPaths,
+    pathTicks: bands.dailyPaths[0]?.length,
     seeds: [scenario.seed],
-    llmReused: Boolean(input.llm && state.llmMetrics.cacheHits > 0),
+    llmReused: Boolean(input.llm && (state.llmMetrics.cacheHits > 0 || (state.llmMetrics.analysisCacheHits ?? 0) > 0)),
     flatBand: snapshot.manifest.flatBand ?? 0.002,
   })
-  const score = {
-    ...scoreForecast(forecasts, realizedReturn(input.sealedBars, priorClose), branch.scored, processMetrics, undefined, {
-      priorReturn: input.priorReturn,
-      historyReturns: input.historyReturns,
-      fiveDayReturn: input.fiveDayReturn,
-    }),
-    processDistortion,
-    processDistorted: processDistortion !== undefined,
-  }
   const stateHash = sha256Hex(canonicalJson({ agents: state.agents, market: state.market, tick: state.market.tickIndex }))
   return {
     runId,
@@ -693,7 +930,7 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
     priorClose,
     finalMarket: state.market,
     forecast: forecasts,
-    score,
+    processDistortion,
     stateHash,
     eventLogHash: sha256Hex(canonicalJson(state.events)),
     checkpoints,
@@ -702,18 +939,49 @@ export async function runScenario(input: RunScenarioInput): Promise<RunResult> {
   }
 }
 
-export interface EnsembleInput extends RunScenarioInput {
+export interface EnsemblePredictionInput extends ScenarioPredictionInput {
   seedCount?: number
 }
 
+export interface EnsembleInput extends EnsemblePredictionInput, SettlementInput {}
+
+export function settlePrediction(prediction: ScenarioPrediction, input: SettlementInput): RunResult {
+  const { processDistortion, ...run } = prediction
+  const { sealedBars } = input
+  return {
+    ...run,
+    score: {
+      ...scoreForecast(run.forecast, realizedReturn(sealedBars, run.priorClose), run.branch.scored, run.processMetrics, undefined, {
+        priorReturn: input.priorReturn,
+        historyReturns: input.historyReturns,
+        fiveDayReturn: input.fiveDayReturn,
+        realizedPath: realizedPath(sealedBars, run.priorClose),
+      }),
+      processDistortion,
+      processDistorted: processDistortion !== undefined,
+    },
+  }
+}
+
 export async function runEnsemble(input: EnsembleInput): Promise<RunResult> {
+  return settlePrediction(await predictEnsemble(input), input)
+}
+
+export async function predictEnsemble(input: EnsemblePredictionInput): Promise<ScenarioPrediction> {
   const seeds = Array.from({ length: input.seedCount ?? 3 }, (_, index) => input.scenario.seed + index)
   const llmCache = input.llmCache ?? new Map<string, LlmDecisionResponse>()
   const reuseLlm = Boolean(input.llm) && seeds.length > 1
-  const results: RunResult[] = []
+  const results: ScenarioPrediction[] = []
   for (const [index, seed] of seeds.entries()) {
-    results.push(await runScenario({
-      ...input,
+    results.push(await predictScenario({
+      snapshot: input.snapshot,
+      agents: input.agents,
+      llm: input.llm,
+      forkFrom: input.forkFrom,
+      branch: input.branch,
+      signal: input.signal,
+      checkpointEveryTick: input.checkpointEveryTick,
+      startSeq: input.startSeq,
       scenario: { ...input.scenario, seed },
       llmCache,
       reuseLlm,
@@ -724,11 +992,12 @@ export async function runEnsemble(input: EnsembleInput): Promise<RunResult> {
   }
   const main = results[0]!
   const returns = results.map((result) => result.finalMarket.last / result.priorClose - 1)
-  const reusedAcrossSeeds = results.slice(1).some((result) => (result.llmMetrics?.cacheHits ?? 0) > 0)
+  const reusedAcrossSeeds = results.slice(1).some((result) => (result.llmMetrics?.cacheHits ?? 0) > 0 || (result.llmMetrics?.analysisCacheHits ?? 0) > 0)
   // Each seed resamples its own session, so pooling the paths covers both sources of
   // spread: which session the agents would have produced, and what repeats of it look like.
   const scenarios = results.flatMap((result) => (result.forecast.daily.sampled ? result.forecast.daily.samples : []))
   const fiveDayScenarios = results.flatMap((result) => (result.forecast.fiveDay?.sampled ? result.forecast.fiveDay.samples : []))
+  const paths = results.flatMap((result) => result.forecast.daily.paths ?? [])
   const forecast = makeForecast({
     runId: main.runId,
     branchId: main.branch.branchId,
@@ -736,21 +1005,12 @@ export async function runEnsemble(input: EnsembleInput): Promise<RunResult> {
     returns,
     scenarios,
     fiveDayScenarios,
+    paths,
+    pathTicks: paths[0]?.length,
     seeds,
     llmReused: reusedAcrossSeeds,
     flatBand: input.snapshot.manifest.flatBand ?? 0.002,
   })
-  const baselineVol = estimateBaselineVol(baselineBarsOf(input.snapshot))
-  const processDistortion = explainProcessDistortion(main.processMetrics, baselineVol, input.snapshot.manifest.processThresholds)
-  const score = {
-    ...scoreForecast(forecast, realizedReturn(input.sealedBars, main.priorClose), main.branch.scored, main.processMetrics, undefined, {
-      priorReturn: input.priorReturn,
-      historyReturns: input.historyReturns,
-      fiveDayReturn: input.fiveDayReturn,
-    }),
-    processDistortion,
-    processDistorted: processDistortion !== undefined,
-  }
   const llmMetrics = results.reduce<LlmMetrics>((sum, result) => {
     const metrics = result.llmMetrics
     if (!metrics) return sum
@@ -760,9 +1020,13 @@ export async function runEnsemble(input: EnsembleInput): Promise<RunResult> {
       degraded: sum.degraded + metrics.degraded,
       inputTokens: sum.inputTokens + metrics.inputTokens,
       outputTokens: sum.outputTokens + metrics.outputTokens,
+      analysisCalls: (sum.analysisCalls ?? 0) + (metrics.analysisCalls ?? 0),
+      analysisCacheHits: (sum.analysisCacheHits ?? 0) + (metrics.analysisCacheHits ?? 0),
+      analysisDegraded: (sum.analysisDegraded ?? 0) + (metrics.analysisDegraded ?? 0),
     }
-  }, { calls: 0, cacheHits: 0, degraded: 0, inputTokens: 0, outputTokens: 0 })
-  return { ...main, runId: input.runId ?? main.runId, forecast, score, agents: results[results.length - 1]!.agents, llmMetrics }
+  }, { calls: 0, cacheHits: 0, degraded: 0, inputTokens: 0, outputTokens: 0, analysisCalls: 0, analysisCacheHits: 0, analysisDegraded: 0 })
+  // The first seed owns the published state, events and their hashes; only the forecast and LLM metrics aggregate seeds.
+  return { ...main, runId: input.runId ?? main.runId, forecast, llmMetrics }
 }
 
 export async function forkRun(
@@ -805,113 +1069,69 @@ interface DecideInput {
   temperature: number
   tickMinutes: 1 | 5
   maxQty: number
+  onEvent?: (event: EngineEvent) => void
 }
 
 async function decideForAgent(input: DecideInput): Promise<import('@aby/contracts').DecisionRecord> {
   const { agent, packet, tick, rng } = input
   const decisionId = `dec-${agent.profile.agentId}-${tick.tickIndex}-${input.state.seq}`
-  if (input.llm && agent.profile.llmEligible && keyTickTimes(tick.tickIndex)) {
-    try {
-      const price = input.state.market.last
-      const buyCapacity = Math.floor(cashOf(agent) / (price * 100) / 100) * 100
-      const reuseKey = input.reuseLlm
-        ? sha256Hex(['seed-reuse', input.llm.model ?? 'default', agent.profile.agentId, String(tick.tickIndex)].join('|'))
-        : undefined
-      const cachedForSeed = reuseKey ? input.llmCache.get(reuseKey) : undefined
-      const output = cachedForSeed
-        ? { response: cachedForSeed, cacheKey: reuseKey!, model: input.llm.model ?? 'reuse', cacheHit: true }
-        : await decideWithLlm({
-          agentId: agent.profile.agentId,
-          role: agent.profile.role,
-          packet,
-          packetHash: packet.hash,
-          decisionPoint: tick.tickIndex,
-          client: input.llm,
-          cache: input.llmCache,
-          context: {
-            maxQty: Math.max(sellableOf(agent), buyCapacity),
-            last: price,
-            limitUp: input.state.limits.limitUp,
-            limitDown: input.state.limits.limitDown,
-            uncertainty: agent.state.beliefs.uncertainty,
-          },
-          signal: input.signal,
-        })
-      if (output.cacheHit) {
-        input.state.llmMetrics.cacheHits++
-      } else {
-        input.state.llmMetrics.calls++
-        input.state.llmMetrics.inputTokens += output.response.usage?.inputTokens ?? 0
-        input.state.llmMetrics.outputTokens += output.response.usage?.outputTokens ?? 0
-      }
-      if (reuseKey && !cachedForSeed) input.llmCache.set(reuseKey, output.response)
-      const response = output.response
-      const action = response.action
-      const requestedQty = Math.max(0, Math.floor(response.qty))
-      const sellable = sellableOf(agent)
-      let qty = requestedQty
-      const llmConstraints: string[] = []
-      if (action === 'buy' && requestedQty % 100 !== 0) llmConstraints.push('lot-rounding')
-      if (action === 'sell' && requestedQty > sellable) llmConstraints.push('t1-locked')
-      if (action === 'buy') qty = Math.floor(qty / 100) * 100
-      if (action === 'sell') qty = Math.min(qty, sellable)
-      const llmContributions = { llm: Math.round(clamp(response.confidence, 0, 1) * 1e6) / 1e6 }
-      if (response.emotion) applyEmotionAdjustment(agent, response.emotion)
-      if (response.beliefUpdate) applyBeliefAdjustment(agent, response.beliefUpdate)
-      if (action === 'hold' || qty <= 0) {
-        return {
-          decisionId,
-          agentId: agent.profile.agentId,
-          tickIndex: tick.tickIndex,
-          action: 'hold',
-          qty: 0,
-          reason: response.reason || 'LLM 选择观望',
-          confidence: response.confidence,
-          factors: action === 'hold' ? ['llm', 'hold'] : ['llm', 'hold', `intent-${action}`],
-          packetHash: packet.hash,
-          llm: { model: output.model, cacheKey: output.cacheKey, degraded: false },
-          orderIds: [],
-          stateBefore: { ...agent.state.states },
-          stateAfter: { ...agent.state.states },
-          behaviorStage: agent.state.behaviorStage,
-          contributions: llmContributions,
-          intentAction: action,
-          intentQty: action === 'hold' ? 0 : requestedQty,
-          constraints: action === 'hold' ? [] : [...llmConstraints],
-        }
-      }
-      return {
-        decisionId,
+  // DS-9: the behavior kernel is the only trade decision chain. LLM analysis is
+  // a sidecar: it can explain or flag anomalies, never change action/qty/state.
+  const decision = ruleDecision(agent, packet, tick, rng, decisionId, input.temperature, input.tickMinutes, input.maxQty)
+  if (!input.llm?.analyze || !agent.profile.llmEligible || !keyTickTimes(tick.tickIndex)) return decision
+  const price = input.state.market.last
+  const buyCapacity = Math.floor(cashOf(agent) / (price * 100) / 100) * 100
+  // Seed 0 must also write the reuse key; otherwise later seeds have nothing
+  // to reuse. Reads are still restricted to reuseLlm runs.
+  const reuseKey = sha256Hex(['analysis-reuse', input.llm.model ?? 'default', agent.profile.agentId, String(tick.tickIndex)].join('|'))
+  try {
+    const cachedForSeed = input.reuseLlm ? input.llmCache.get(reuseKey) : undefined
+    const output = cachedForSeed && 'narrative' in cachedForSeed
+      ? { response: cachedForSeed, cacheKey: reuseKey!, model: input.llm.model ?? 'reuse', cacheHit: true }
+      : await analyzeWithLlm({
         agentId: agent.profile.agentId,
-        tickIndex: tick.tickIndex,
-        action,
-        qty,
-        reason: response.reason || 'LLM 决策',
-        confidence: clamp(response.confidence, 0, 1),
-        factors: ['llm'],
+        role: agent.profile.role,
+        packet,
         packetHash: packet.hash,
-        llm: { model: output.model, cacheKey: output.cacheKey, degraded: false },
-        orderIds: [],
-        stateBefore: { ...agent.state.states },
-        stateAfter: { ...agent.state.states },
-        behaviorStage: agent.state.behaviorStage,
-        contributions: llmContributions,
-        intentAction: action,
-        intentQty: requestedQty,
-        constraints: [...llmConstraints],
-      }
-    } catch (error) {
-      input.state.llmMetrics.degraded++
-      pushEvent(input.state, input.branchId, tick, 'llm_degraded', {
-        agentId: agent.profile.agentId,
-        cacheKey: `llm-${agent.profile.agentId}-${packet.hash.slice(0, 16)}`,
-        reason: error instanceof LlmInvalidOutputError
-          ? `${error.code}: ${error.message}`
-          : error instanceof Error ? error.message : String(error),
+        decisionPoint: tick.tickIndex,
+        client: input.llm,
+        cache: input.llmCache,
+        context: {
+          maxQty: Math.max(sellableOf(agent), buyCapacity),
+          last: price,
+          limitUp: input.state.limits.limitUp,
+          limitDown: input.state.limits.limitDown,
+          uncertainty: agent.state.beliefs.uncertainty,
+        },
+        signal: input.signal,
       })
+    input.state.llmMetrics.analysisCalls = (input.state.llmMetrics.analysisCalls ?? 0) + (output.cacheHit ? 0 : 1)
+    input.state.llmMetrics.analysisCacheHits = (input.state.llmMetrics.analysisCacheHits ?? 0) + (output.cacheHit ? 1 : 0)
+    if (!output.cacheHit) {
+      input.state.llmMetrics.inputTokens += output.response.usage?.inputTokens ?? 0
+      input.state.llmMetrics.outputTokens += output.response.usage?.outputTokens ?? 0
     }
+    if (reuseKey && !(cachedForSeed && 'narrative' in cachedForSeed)) input.llmCache.set(reuseKey, output.response)
+    decision.analysis = {
+      model: output.model,
+      cacheKey: output.cacheKey,
+      degraded: false,
+      narrative: output.response.narrative,
+      anomalies: output.response.anomalies,
+      scenarioTags: output.response.scenarioTags,
+      confidence: output.response.confidence,
+    }
+    pushEvent(input.state, input.branchId, tick, 'llm_analysis', { agentId: agent.profile.agentId, analysis: decision.analysis }, input.onEvent)
+  } catch (error) {
+    input.state.llmMetrics.analysisDegraded = (input.state.llmMetrics.analysisDegraded ?? 0) + 1
+    const reason = error instanceof LlmInvalidOutputError
+      ? `${error.code}: ${error.message}`
+      : error instanceof Error ? error.message : String(error)
+    const cacheKey = reuseKey ?? `analysis-${agent.profile.agentId}-${packet.hash.slice(0, 16)}`
+    decision.analysis = { model: input.llm.model ?? 'unknown', cacheKey, degraded: true }
+    pushEvent(input.state, input.branchId, tick, 'llm_analysis_degraded', { agentId: agent.profile.agentId, cacheKey, reason }, input.onEvent)
   }
-  return ruleDecision(agent, packet, tick, rng, decisionId, input.temperature, input.tickMinutes, input.maxQty)
+  return decision
 }
 
 export function ruleDecision(
@@ -935,10 +1155,31 @@ export function ruleDecision(
   const stage = agent.state.behaviorStage ?? 'normal'
   const redemptionPressure = agent.state.redemptionPressure ?? 0
   switch (role) {
-    case 'quant':
-      if (ret5 < -0.003) buy += 0.4
-      if (ret5 > 0.003) sell += 0.3
+    case 'quant': {
+      // P3-3: hft provides liquidity (negative autocorrelation), factor chases drift
+      // (positive). One mixed role cancelled the other's signature — orderFlowAutocorr
+      // flipped sign across days precisely because these two were pooled.
+      const style = agent.profile.style ?? 'hft'
+      if (style === 'hft') {
+        const positionValue = lot ? lot.qty * packet.market.last * 100 : 0
+        const equity = Math.max(1, portfolioEquity(agent, packet.market.last))
+        const target = targetWeightFor(agent, packet.market.last)
+        const weight = positionValue / equity
+        if (ret5 < -0.0015 && weight < target) {
+          buy = Math.max(buy, sell + 0.12, 0.32)
+          sell = Math.min(sell, 0.18)
+        }
+        if (ret5 > 0.0015 && weight > target) {
+          sell = Math.max(sell, buy + 0.12, 0.32)
+          buy = Math.min(buy, 0.18)
+        }
+      } else {
+        if (ret5 < -0.002) buy += 0.2
+        if (ret5 > 0.002) buy += 0.35
+        if (ret5 > 0.006) sell += 0.2
+      }
       break
+    }
     case 'retail_value':
       if (lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.985) buy += 0.35
       if (ret5 < -0.01) buy += 0.2
@@ -953,16 +1194,35 @@ export function ruleDecision(
       if (unrealized < -0.05) sell += 0.5
       if (agent.state.states.greed > 0.7) buy += 0.15
       break
-    case 'hot_money':
-      if (ret5 > 0.003 && packet.market.limitState !== 'up') buy += 0.35
-      if (agent.state.states.fear > 0.6) sell += 0.3
+    case 'hot_money': {
+      // P3-3 seat styles: board chases strength, relay rides sentiment, scalp fades dips.
+      const style = agent.profile.style ?? 'relay'
+      if (style === 'board') {
+        if (ret5 > 0.004 && packet.market.limitState !== 'up') buy += 0.5
+        if (ret5 < -0.004) sell += 0.4
+      } else if (style === 'relay') {
+        if (ret5 > 0.003 && packet.market.limitState !== 'up') buy += 0.35
+        if (packet.social && packet.social.bullishShare > 0.55) buy += 0.2
+        if (agent.state.states.fear > 0.6) sell += 0.3
+      } else {
+        if (ret5 < -0.003 && packet.market.limitState !== 'down') buy += 0.3
+        if (ret5 > 0.005) sell += 0.35
+        // Sentiment-aware: a hot tape keeps scalpers holding instead of fading.
+        const temp = clamp(temperature / 100, -1, 1)
+        sell -= Math.max(0, temp) * 0.25
+        buy += Math.max(0, temp) * 0.15
+      }
       break
+    }
     case 'northbound_arb':
       if (packet.market.premium !== undefined && packet.market.premium < -0.002) buy += 0.4
       if (packet.market.premium !== undefined && packet.market.premium > 0.002) sell += 0.4
       break
     case 'mutual_fund':
-      if (redemptionPressure < 0.4 && (ret5 < -0.006 || (lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.98))) buy += 0.25
+      if (redemptionPressure < 0.4 && lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.999) {
+        buy += 0.6
+        sell *= 0.6
+      } else if (redemptionPressure < 0.4 && ret5 < -0.006) buy += 0.35
       if (redemptionPressure > 0.5) {
         buy = 0
         sell += 0.2 + redemptionPressure * 0.5
@@ -970,7 +1230,13 @@ export function ruleDecision(
       if (ret5 > 0.02) sell += 0.1
       break
     case 'insurer':
-      if (ret5 < -0.006 || (lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.98)) buy += 0.3
+      if (ret5 < -0.0005 || (lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.999)) {
+        buy = Math.max(buy, sell + 0.25, 0.45)
+        sell *= 0.35
+      } else if (lot && packet.market.last < agent.state.beliefs.anchorPrice * 0.98) {
+        buy += 0.6
+        sell *= 0.6
+      }
       if (ret5 > 0.02) sell += 0.1
       break
     default:
@@ -987,8 +1253,9 @@ export function ruleDecision(
     buy = 0
     sell += 0.6
   } else if (stage === 'reenter') {
-    buy += 0.12
-    sell -= 0.08
+    // DS-5: trapped holders reaching cost release supply instead of re-adding.
+    buy = 0
+    sell += 0.3
   } else if (stage === 'redemption') {
     buy = 0
     sell += 0.25
@@ -998,6 +1265,12 @@ export function ruleDecision(
   } else if (stage === 'margin_call') {
     buy = 0
     sell += 0.5
+  } else if (stage === 'stop_loss') {
+    buy = 0
+    sell += 0.5
+  } else if (stage === 'liquidation') {
+    buy = 0
+    sell += 0.8
   }
   buy += rng.normal() * 0.04
   sell += rng.normal() * 0.04
@@ -1021,16 +1294,31 @@ export function ruleDecision(
     buy *= 0.35
   }
   buy *= clamp(agent.state.portfolio.cash / Math.max(1, agent.profile.initialCash * 0.15), 0.15, 1.1)
+  // Thresholds scale with the role's attention trait: high-attention roles (hot
+  // money, quant, northbound) act on smaller score gaps — that is the mechanism
+  // by which they dominate intraday turnover in real ETF markets. Patient roles
+  // (insurer, retail_value) keep the base thresholds, so raising participation
+  // comes from behaviour, not from one global knob.
+  const attention = clamp(agent.profile.traits.attention, 0, 1)
+  const thresholdScale = clamp(0.95 - attention, 0.4, 0.9)
+  const buyWithPosition = 0.10 * thresholdScale
+  const buyEdge = 0.028 * thresholdScale
+  const sellFloor = 0.075 * thresholdScale
+  const noPosition = 0.07 * thresholdScale
   let action: 'buy' | 'sell' | 'hold' = 'hold'
   if (!hasPosition) {
-    if (buy > 0.1 && buy > sell) action = 'buy'
-  } else if (buy > 0.14 && buy > sell + 0.04) {
+    if (buy > noPosition && buy > sell) action = 'buy'
+  } else if (buy > buyWithPosition && buy > sell + buyEdge) {
     action = 'buy'
-  } else if (sell > 0.12 && sell > buy) {
+  } else if (sell > sellFloor && sell > buy) {
     action = 'sell'
   }
+  const strength = Math.abs((action === 'buy' ? buy - sell : sell - buy)) * (action === 'hold' ? 0 : 1)
   const sinceLastTrade = agent.state.lastTrade ? tick.tickIndex - agent.state.lastTrade.tickIndex : 99
-  const cooldownTicks = Math.max(1, Math.round(1 + agent.profile.traits.patience * 3))
+  // Cooldown also scales with attention: tick-level actors (quant/hot-money)
+  // re-enter every tick, patient allocators sit out multiple ticks. Without
+  // this, patience alone froze 80%+ of agents out of most ticks.
+  const cooldownTicks = Math.max(1, Math.round(agent.profile.traits.patience * 2 * (1.4 - attention)))
   if (sinceLastTrade < cooldownTicks) {
     return {
       decisionId,
@@ -1053,7 +1341,9 @@ export function ruleDecision(
     }
   }
   const participation = participationFactor(tick.tickIndex, tickMinutes)
-  let qty = action === 'hold' ? 0 : decideQty(agent, action, packet.market.last, rng, participation, maxQty)
+  let qty = action === 'hold'
+    ? 0
+    : decideQty(agent, action, packet.market.last, rng, participation, maxQty, strength)
   let intentAction: 'buy' | 'sell' | 'hold' = action
   let intentQty = qty
   const constraints: string[] = []
@@ -1163,30 +1453,38 @@ function peerSignal(flows: Record<string, CohortFlow>, cohort: string, contagion
   return { buy: flow.buy / total, sell: flow.sell / total }
 }
 
-function enforceMarginCalls(
+/**
+ * DS-5: enforce constraint-driven sales after regular matching. Because this
+ * runs on the remaining sellable position, a discretionary sale earlier in the
+ * same tick cannot be double-counted. Limit-down blocks execution but not the
+ * stage, so the constraint resumes on the next tradable tick.
+ */
+function enforcePressureSales(
   state: SimulationState,
   tick: TickSpec,
   tradingDay: TradingDay,
   branchId: string,
+  liquidityCap: number,
+  structural: StructuralParameters,
   onEvent?: (event: EngineEvent) => void,
 ): { fills: Fill[]; sellVolume: number } {
   const fills: Fill[] = []
   let sellVolume = 0
   const price = state.market.last
   for (const agent of state.agents) {
-    const debt = agent.state.portfolio.marginDebt ?? 0
-    if (debt <= 0) continue
-    const equity = portfolioEquity(agent, price)
-    const ratio = marginRatio(agent, price)
-    if (ratio === undefined || ratio >= 1.3) continue
-    agent.state.behaviorStage = 'margin_call'
+    const plan = planPressureSale(agent, price, liquidityCap, structural)
+    if (!plan) continue
+    agent.state.behaviorStage = plan.stage
     if (state.market.limitState === 'down') continue
-    const qty = sellableOf(agent)
+    const qty = Math.min(plan.qty, sellableOf(agent))
     if (qty <= 0) continue
-    const notional = Math.round(price * qty * 100)
+    const debt = agent.state.portfolio.marginDebt ?? 0
+    const equity = pressureEquity(agent, price)
+    const ratio = marginRatio(agent, price)
+    const notional = Math.round(price * qty * instrumentSpec('510300').multiplier)
     const fill: Fill = {
-      fillId: `margin-${agent.profile.agentId}-${tick.tickIndex}`,
-      orderId: `margin-${agent.profile.agentId}-${tick.tickIndex}`,
+      fillId: `pressure-${plan.kind}-${agent.profile.agentId}-${tick.tickIndex}`,
+      orderId: `pressure-${plan.kind}-${agent.profile.agentId}-${tick.tickIndex}`,
       agentId: agent.profile.agentId,
       tickIndex: tick.tickIndex,
       symbol: '510300',
@@ -1199,20 +1497,33 @@ function enforceMarginCalls(
       remainingQty: 0,
     }
     applyFill(agent, fill, tradingDay)
-    if (agent.state.portfolio.cash >= (agent.state.portfolio.marginDebt ?? 0)) {
+    if (plan.kind === 'margin_call' && agent.state.portfolio.cash >= (agent.state.portfolio.marginDebt ?? 0)) {
       agent.state.portfolio.cash -= agent.state.portfolio.marginDebt ?? 0
       agent.state.portfolio.marginDebt = 0
     }
     fills.push(fill)
     sellVolume += qty
-    pushEvent(state, branchId, tick, 'margin_call', {
+    pushEvent(state, branchId, tick, 'pressure_liquidation', {
       agentId: agent.profile.agentId,
+      kind: plan.kind,
       qty,
       price,
-      debt,
       equity,
-      ratio: Math.round(ratio * 1e6) / 1e6,
+      reason: plan.reason,
+      ...(ratio !== undefined ? { ratio: Math.round(ratio * 1e6) / 1e6 } : {}),
+      ...(agent.profile.role === 'mutual_fund' ? { pressure: agent.state.redemptionPressure ?? 0 } : {}),
     }, onEvent)
+    // Backward-compatible event for existing audits and behavior tests.
+    if (plan.kind === 'margin_call' && ratio !== undefined) {
+      pushEvent(state, branchId, tick, 'margin_call', {
+        agentId: agent.profile.agentId,
+        qty,
+        price,
+        debt,
+        equity,
+        ratio: Math.round(ratio * 1e6) / 1e6,
+      }, onEvent)
+    }
   }
   return { fills, sellVolume }
 }

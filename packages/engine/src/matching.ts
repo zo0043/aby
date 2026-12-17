@@ -7,7 +7,8 @@ import type {
   Shares,
   TradingDay,
 } from '@aby/contracts'
-import { cashOf, feeBreakdown, roundPrice, sellableOf, tickSizeFor, validateOrder, applyFill } from './constraints.ts'
+import { cashOf, feeBreakdown, roundPrice, sellableOf, shortCapacityFor, tickSizeFor, validateOrder, applyFill } from './constraints.ts'
+import { instrumentSpec } from './instrument.ts'
 import type { MarketLimits } from './pricing.ts'
 
 export interface MatchingInput {
@@ -48,7 +49,10 @@ export function executeOrders(input: MatchingInput): MatchingResult {
       rejections.push({ orderId: order.orderId, code: 'invalid_order', detail: 'Agent 不存在' })
       continue
     }
-    const rejection = validateOrder(order, agent, input.market, cashOf(agent), sellableOf(agent), input.limits)
+    // DS-8 S2: futures may sell beyond the long position up to a bounded short
+    // capacity; every other instrument keeps the plain sellable cap.
+    const sellCap = sellableOf(agent) + shortCapacityFor(agent, order.symbol, input.market.last)
+    const rejection = validateOrder(order, agent, input.market, cashOf(agent), sellCap, input.limits)
     if (rejection) {
       rejections.push(rejection)
       continue
@@ -77,7 +81,7 @@ export function executeOrders(input: MatchingInput): MatchingResult {
       rejections.push({ orderId: order.orderId, code: 'no_liquidity', detail: '盘口深度不足' })
       continue
     }
-    const notional = Math.round(execPrice * qty * 100)
+    const notional = Math.round(execPrice * qty * instrumentSpec(order.symbol).multiplier)
     const remainingQty = Math.max(0, order.qty - qty)
     const fill: Fill = {
       fillId: `fill-${order.orderId}-${fills.length}`,
@@ -102,6 +106,72 @@ export function executeOrders(input: MatchingInput): MatchingResult {
     else sellVolume += qty
   }
 
+  return {
+    fills,
+    rejections,
+    netImbalance: buyVolume - sellVolume,
+    buyVolume,
+    sellVolume,
+    participants: touched.size,
+    residuals,
+  }
+}
+
+export interface MultiBookMatchingInput {
+  orders: OrderIntent[]
+  agents: Agent[]
+  /** One independent order book per symbol. */
+  markets: MarketTick[]
+  limitsBySymbol: Record<string, MarketLimits>
+  depthBySymbol: Record<string, number>
+  tickIndex: number
+  tradingDay: TradingDay
+  isClosingAuction?: boolean
+}
+
+/**
+ * DS-8 S2: route orders to independent symbol books. Depth, limits and residuals
+ * are isolated per instrument; only the aggregate result is merged.
+ */
+export function executeMultiBookOrders(input: MultiBookMatchingInput): MatchingResult {
+  const marketBySymbol = new Map(input.markets.map((market) => [market.symbol, market]))
+  const grouped = new Map<string, OrderIntent[]>()
+  for (const order of input.orders) {
+    const list = grouped.get(order.symbol) ?? []
+    list.push(order)
+    grouped.set(order.symbol, list)
+  }
+  const fills: Fill[] = []
+  const rejections: Rejection[] = []
+  const residuals: OrderIntent[] = []
+  const touched = new Set<string>()
+  let buyVolume = 0
+  let sellVolume = 0
+  for (const [symbol, orders] of grouped) {
+    const market = marketBySymbol.get(symbol)
+    const limits = input.limitsBySymbol[symbol]
+    const depth = input.depthBySymbol[symbol]
+    if (!market || !limits || depth === undefined) {
+      rejections.push(...orders.map((order) => ({ orderId: order.orderId, code: 'invalid_order' as const, detail: `no book for ${symbol}` })))
+      continue
+    }
+    const result = executeOrders({
+      orders,
+      agents: input.agents,
+      market,
+      limits,
+      tickIndex: input.tickIndex,
+      tradingDay: input.tradingDay,
+      depthShares: depth,
+      isClosingAuction: input.isClosingAuction,
+    })
+    fills.push(...result.fills)
+    rejections.push(...result.rejections)
+    residuals.push(...result.residuals)
+    buyVolume += result.buyVolume
+    sellVolume += result.sellVolume
+    for (const fill of result.fills) touched.add(fill.agentId)
+  }
   return {
     fills,
     rejections,

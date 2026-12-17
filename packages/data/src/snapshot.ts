@@ -12,6 +12,7 @@ import type {
   SnapshotFile,
   SnapshotManifest,
   SocialDigest,
+  StyleLaneRecord,
   Sourced,
 } from '@aby/contracts'
 import { canonicalJson, FutureDataError } from '@aby/contracts'
@@ -24,23 +25,29 @@ export function createMarketSnapshot(bundle: SnapshotBundle): MarketSnapshot {
   return {
     manifest: bundle.manifest,
     slice(asOf, tickIndex) {
-      const visibleBars = bundle.baselineBars.filter((bar) => bar.availableAt <= asOf)
-      const visibleDaily = bundle.baselineDaily.filter((bar) => bar.availableAt <= asOf)
-      const news = bundle.news.filter((item) => item.availableAt <= asOf)
-      const social = latest(bundle.social, asOf, (item) => item.asOf)
-      const fundFlow = latest(bundle.fundFlow, asOf, (item) => item.asOf)
-      const holdings = latest(bundle.holdings, asOf, (item) => item.asOf)
-      const pcf = bundle.pcf && bundle.pcf.asOf <= asOf ? bundle.pcf : undefined
-      const nav = bundle.nav && bundle.nav.asOf <= asOf ? bundle.nav : undefined
+      const cutoff = instantMs(asOf)
+      const visibleBars = bundle.baselineBars.filter((bar) => instantMs(bar.availableAt) <= cutoff)
+      const visibleDaily = bundle.baselineDaily.filter((bar) => instantMs(bar.availableAt) <= cutoff)
+      const news = bundle.news.filter((item) => instantMs(item.availableAt) <= cutoff)
+      const social = latest(bundle.social, cutoff, (item) => item.asOf)
+      const fundFlow = latest(bundle.fundFlow, cutoff, (item) => item.asOf)
+      const holdings = latest(bundle.holdings, cutoff, (item) => item.asOf)
+      const styleLanes = (bundle.styleLanes ?? []).filter((item) => instantMs(item.availableAt) <= cutoff)
+      const pcf = bundle.pcf && instantMs(bundle.pcf.asOf) <= cutoff ? bundle.pcf : undefined
+      const nav = bundle.nav && instantMs(bundle.nav.asOf) <= cutoff ? bundle.nav : undefined
       const priorClose = visibleBars.length > 0
         ? visibleBars[visibleBars.length - 1]!.close
         : visibleDaily.length > 0
           ? visibleDaily[visibleDaily.length - 1]!.close
           : 0
-      const futureCount = bundle.news.filter((item) => item.availableAt > asOf).length +
-        bundle.social.filter((item) => item.asOf > asOf).length +
-        bundle.fundFlow.filter((item) => item.asOf > asOf).length +
-        bundle.holdings.filter((item) => item.asOf > asOf).length
+      const futureCount = bundle.news.filter((item) => instantMs(item.availableAt) > cutoff).length +
+        bundle.social.filter((item) => instantMs(item.asOf) > cutoff).length +
+        bundle.fundFlow.filter((item) => instantMs(item.asOf) > cutoff).length +
+        bundle.holdings.filter((item) => instantMs(item.asOf) > cutoff).length +
+        (bundle.styleLanes ?? []).filter((item) => instantMs(item.availableAt) > cutoff).length
+      const streamTimes = news.map((item) => item.availableAt)
+      if (social) streamTimes.push(social.asOf)
+      if (fundFlow) streamTimes.push(fundFlow.asOf)
       const view: MarketView = {
         asOf,
         tickIndex,
@@ -62,18 +69,26 @@ export function createMarketSnapshot(bundle: SnapshotBundle): MarketSnapshot {
         holdings: holdings
           ? sourced(holdings, holdings.asOf, holdings.sourceMark, origin)
           : { status: 'missing', reason: 'not_published', source: 'proxy' },
+        styleLanes: styleLanes.length > 0
+          ? sourced(styleLanes, styleLanes[styleLanes.length - 1]!.availableAt, styleLanes[styleLanes.length - 1]!.sourceMark, origin)
+          : undefined,
         pcf: pcf ? sourced(pcf, pcf.asOf, pcf.sourceMark, origin) : undefined,
         nav: nav ? sourced(nav, nav.asOf, nav.sourceMark, origin) : undefined,
         readiness: bundle.manifest.readiness,
         audit: {
           rejectedFutureRecords: futureCount,
-          newestAvailableAt: newestAvailable([...news.map((item) => item.availableAt), bundle.social[0]?.asOf, bundle.fundFlow[0]?.asOf].filter(Boolean) as string[]),
+          newestAvailableAt: latest(streamTimes, cutoff, (timestamp) => timestamp) ?? null,
         },
       }
       return view
     },
     readVisible(record, asOf) {
-      if (record.availableAt > asOf) {
+      const available = instantMs(record.availableAt)
+      const cutoff = instantMs(asOf)
+      if (!Number.isFinite(available) || !Number.isFinite(cutoff)) {
+        throw new FutureDataError('record visibility requires valid offset-bearing timestamps')
+      }
+      if (available > cutoff) {
         throw new FutureDataError(`record available at ${record.availableAt} is after asOf ${asOf}`)
       }
       return record
@@ -93,14 +108,25 @@ function sourced<T>(value: T, availableAt: string, source: 'real' | 'proxy' | 's
   }
 }
 
-function latest<T>(items: T[], asOf: string, get: (item: T) => string): T | undefined {
-  let chosen: T | undefined
-  for (const item of items) if (get(item) <= asOf) chosen = item
-  return chosen
+// A timezone-free Date.parse would silently use the machine's local zone.
+function instantMs(value: string): number {
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
+    ? Date.parse(value)
+    : Number.NaN
 }
 
-function newestAvailable(values: string[]): string | null {
-  return values.length ? values.sort().at(-1) ?? null : null
+function latest<T>(items: T[], cutoff: number, get: (item: T) => string): T | undefined {
+  let chosen: T | undefined
+  let newest = -Infinity
+  for (const item of items) {
+    const instant = instantMs(get(item))
+    // Keep the last record when publication instants tie.
+    if (instant <= cutoff && instant >= newest) {
+      chosen = item
+      newest = instant
+    }
+  }
+  return chosen
 }
 
 function sessionFor(tickIndex: number): MarketView['session'] {
@@ -124,6 +150,7 @@ export function writeSnapshot(dir: string, bundle: SnapshotBundle): WriteSnapsho
     { file: fileEntry('stream/social.jsonl', 'jsonl', bundle.social.length, 'social_digest@1.0.0', 'stream'), content: jsonl(bundle.social) },
     { file: fileEntry('stream/fundflow.jsonl', 'jsonl', bundle.fundFlow.length, 'fund_flow@1.0.0', 'stream'), content: jsonl(bundle.fundFlow) },
     { file: fileEntry('baseline/holdings.jsonl', 'jsonl', bundle.holdings.length, 'holding_proxy@1.0.0', 'baseline'), content: jsonl(bundle.holdings) },
+    { file: fileEntry('baseline/style_lanes.jsonl', 'jsonl', bundle.styleLanes?.length ?? 0, 'style_lane@1.0.0', 'baseline'), content: jsonl(bundle.styleLanes ?? []) },
     { file: fileEntry('baseline/pcf.json', 'json', bundle.pcf?.constituents.length ?? 0, 'pcf@1.0.0', 'baseline'), content: JSON.stringify(bundle.pcf ?? null, null, 2) },
     { file: fileEntry('baseline/nav.json', 'json', bundle.nav ? 1 : 0, 'etf_nav@1.0.0', 'baseline'), content: JSON.stringify(bundle.nav ?? null, null, 2) },
     { file: fileEntry('sealed/outcome_bars_5m.jsonl', 'jsonl', bundle.sealedBars?.length ?? 0, 'bar_5m@1.0.0', 'sealed'), content: jsonl(bundle.sealedBars ?? []) },
@@ -206,6 +233,9 @@ export function loadSnapshot(dir: string): SnapshotBundle {
   const social = parseJsonl<SocialDigest>(read('stream/social.jsonl'))
   const fundFlow = parseJsonl<FundFlow>(read('stream/fundflow.jsonl'))
   const holdings = parseJsonl<HoldingProxy>(read('baseline/holdings.jsonl'))
+  const styleLanes = existsSync(join(dir, 'baseline/style_lanes.jsonl'))
+    ? parseJsonl<StyleLaneRecord>(read('baseline/style_lanes.jsonl'))
+    : undefined
   const pcf = JSON.parse(read('baseline/pcf.json')) as PcfSnapshot | null
   const nav = JSON.parse(read('baseline/nav.json')) as EtfNav | null
   const sealedBars = parseJsonl<Bar>(read('sealed/outcome_bars_5m.jsonl'))
@@ -217,6 +247,7 @@ export function loadSnapshot(dir: string): SnapshotBundle {
     social,
     fundFlow,
     holdings,
+    styleLanes,
     pcf: pcf ?? undefined,
     nav: nav ?? undefined,
     sealedBars,
@@ -244,7 +275,7 @@ function parseJsonl<T>(content: string): T[] {
   return content.split('\n').filter(Boolean).map((line) => JSON.parse(line) as T)
 }
 function countMarks(bundle: SnapshotBundle): SnapshotManifest['counts'] {
-  const records = [...bundle.baselineBars, ...bundle.baselineDaily, ...bundle.news, ...bundle.social, ...bundle.fundFlow, ...bundle.holdings, ...(bundle.sealedBars ?? [])]
+  const records = [...bundle.baselineBars, ...bundle.baselineDaily, ...bundle.news, ...bundle.social, ...bundle.fundFlow, ...bundle.holdings, ...(bundle.styleLanes ?? []), ...(bundle.sealedBars ?? [])]
   const counts = { real: 0, proxy: 0, simulated: 0, byDataset: {} as Record<string, { real: number; proxy: number; simulated: number }> }
   for (const record of records) {
     const mark = 'sourceMark' in record ? record.sourceMark : 'simulated'

@@ -47,7 +47,12 @@ export function computeProcessMetrics(
     participationRate: round(clamp(participationRate, 0, 1)),
     polarization: round(clamp(polarization, 0, 1)),
     cascadeDepth,
-    forcedLiquidationCount: fills.filter((fill) => fill.orderId.startsWith('margin-')).length,
+    // DS-5 pressure sales stamp `pressure-${plan.kind}-${agentId}-${tick}` (engine.ts
+    // enforcePressureSales). The old filter looked for a `margin-` prefix no producer ever
+    // wrote, so a margin-call cascade read as 0 forever. Match the actual producer prefix and
+    // count only plan.kind === 'margin_call' (NOT redemption/stop_loss/liquidation/break_even),
+    // so a forced liquidation of any other kind cannot be mistaken for a margin call.
+    forcedLiquidationCount: fills.filter((fill) => fill.orderId.startsWith('pressure-margin_call-')).length,
     roundTripSellShare: round(clamp(roundTripSellShare, 0, 1)),
   }
 }

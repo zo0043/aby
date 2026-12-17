@@ -6,6 +6,7 @@ import type {
   ContagionCompareView,
   ReadinessReport,
   DecisionView,
+  FactorLaneView,
   InjectionRequest,
   InjectionResult,
   ReviewView,
@@ -15,9 +16,22 @@ import type {
   SeriesPoint,
   StateView,
 } from '@aby/contracts'
+export type { FactorLaneView } from '@aby/contracts'
 
 const TOKEN_KEY = 'aby-sandbox-token'
 let token = ''
+
+/**
+ * Reverse-proxy base prefix. When the panel is served under a sub-path
+ * (e.g. nginx location /aby-panel/ → loopback panel server), root-relative
+ * `/api/...` fetches would hit the outer app instead of the panel. Detection
+ * is runtime-based so the loopback/dev deployment keeps the stock behavior.
+ */
+const BASE_PREFIX = location.pathname.startsWith('/aby-panel/') ? '/aby-panel' : ''
+
+export function apiUrl(path: string): string {
+  return BASE_PREFIX + path
+}
 
 /** Read the panel token; a `#token=` fragment is accepted once for noopener full-screen windows. */
 function readToken(): void {
@@ -70,7 +84,7 @@ export async function bootstrap(): Promise<void> {
   const params = new URLSearchParams(location.search)
   const ticket = params.get('ticket')
   if (ticket) {
-    const response = await fetch('/api/session', {
+    const response = await fetch(apiUrl('/api/session'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-sandbox-request': '1' },
       body: JSON.stringify({ ticket }),
@@ -87,7 +101,7 @@ export async function bootstrap(): Promise<void> {
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     ...options,
     headers: {
       ...(options.body ? { 'content-type': 'application/json' } : {}),
@@ -108,6 +122,105 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return payload.data as T
 }
 
+
+// ── P2-1 意图反演（pattern library + 分层资金对照）──────────────────────
+export interface IntentEvidence { dataset: string; field: string; value: number; note: string }
+export interface IntentPattern { name: string; strength: number; grade: 'inferable' | 'hypothesis'; evidence: IntentEvidence[] }
+export interface IntentLayer {
+  role: string
+  netFlowReal: number | null
+  netFlowSim: number
+  directionReal: 'in' | 'out' | 'flat' | 'unknown'
+  directionSim: 'in' | 'out' | 'flat'
+  agreement: boolean | null
+  mappingConfidence?: number
+  mappedShare?: { bucket: string; value: number; ci: [number, number] }
+}
+export interface CohortMappingView {
+  date: string
+  method: 'M0_assertion' | 'M1_diagonal' | 'M2_unmixing'
+  windowDays: number
+  matrix: Array<{
+    cohort: string
+    shares: Array<{ bucket: string; value: number; ci: [number, number]; confidence: 'high' | 'medium' | 'low' }>
+    columnNote: string | null
+  }>
+  conditionNumber: number
+  diagnostics: {
+    identityErrorMax: number | null
+    lodoMape: number | null
+    residualByBucket: Array<{ bucket: string; mape: number | null }>
+    seedSpread: number | null
+    scaleRatioMedian: number | null
+    zeroSimulationDays: number
+    nullFlowDays: number
+  }
+  grade: 'estimation' | 'assertion'
+  note: string
+  unknowable: string[]
+}
+export interface IntentView {
+  runId: string
+  date: string
+  patterns: IntentPattern[]
+  layers: IntentLayer[]
+  cohortMapping?: CohortMappingView
+  fit: { note: string }
+  unknowable: string[]
+}
+export interface FlowSeriesPoint { tick: number; at: string; cohort: string; netBuy: number; buyVolume: number; sellVolume: number }
+
+
+// ── P2-2 盘前情景预测 ────────────────────────────────────────────────
+export interface PreopenScenario {
+  id: 'A' | 'B' | 'C'
+  label: string
+  probability: number
+  openRange: [number, number]
+  pathBand: { p10: number; p50: number; p90: number }
+  triggers: string[]
+  narrative: string
+}
+export interface PreopenForecastView {
+  runId: string
+  date: string
+  model: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; iterations: number | null }
+  scenarios: PreopenScenario[]
+  caveats: string[]
+}
+
+// ── P2-3 复盘归因差距板 ──────────────────────────────────────────────
+export interface ReviewGapView {
+  runId: string
+  date: string
+  scored: boolean
+  blockedReason?: string
+  realized: number | null
+  direction: { predicted: string | null; hit: boolean | null }
+  magnitudeError: number | null
+  path: { inBand: number; outBand: number; bandCoverage: number | null }
+  quantiles: { p10: number; p50: number; p90: number } | null
+  /** DS-1: distributional path score (null on pre-DS-1 runs). */
+  pathScore?: {
+    crps: number | null
+    normalizedCrps: number | null
+    coverage: number | null
+    ticksScored: number
+    ticksTotal: number
+    pathsUsed: number
+    lowVariation: boolean
+  } | null
+  /** DS-1: per-tick predictive band for the gap board chart. */
+  bandSeries?: Array<{ tick: number; p10: number; p50: number; p90: number }>
+  realizedTicks: Array<{ tick: number; at: string; return: number | null; volume: number }>
+  attribution: {
+    layers: IntentLayer[]
+    news: Array<{ title: string; tone: number | null; availableAt: string }>
+    processDistorted: boolean
+    volatility: number | null
+  }
+  caveats: string[]
+}
 export const api = {
   config: () => request<{ dates: string[]; version: string; origin: string; readiness?: ReadinessReport }>('/api/config'),
   runs: () => request<RunStatus[]>('/api/runs'),
@@ -120,13 +233,21 @@ export const api = {
   review: (runId: string, branch = 'baseline') => request<ReviewView>(`/api/runs/${encodeURIComponent(runId)}/review?branch=${encodeURIComponent(branch)}`),
   inject: (runId: string, input: InjectionRequest) => request<InjectionResult>(`/api/runs/${encodeURIComponent(runId)}/inject`, { method: 'POST', body: JSON.stringify(input) }),
   sentiment: (runId: string, input: InjectionRequest) => request<InjectionResult>(`/api/runs/${encodeURIComponent(runId)}/sentiment`, { method: 'POST', body: JSON.stringify(input) }),
+  parameters: (runId: string, input: InjectionRequest) => request<InjectionResult>(`/api/runs/${encodeURIComponent(runId)}/parameters`, { method: 'POST', body: JSON.stringify(input) }),
   deleteBranch: (runId: string, branchId: string) => request<boolean>(`/api/runs/${encodeURIComponent(runId)}/branches/${encodeURIComponent(branchId)}`, { method: 'DELETE' }),
   resumeRun,
   cancelRun,
   contagionAb,
   runBatch,
   getBatch,
-  eventsUrl: (runId: string, branch = 'baseline') => `/api/runs/${encodeURIComponent(runId)}/events?branch=${encodeURIComponent(branch)}`,
+  intent: (runId: string, branch = 'baseline') => request<IntentView>(`/api/runs/${encodeURIComponent(runId)}/intent?branch=${encodeURIComponent(branch)}`),
+  preopen: (runId: string) => request<PreopenForecastView>(`/api/runs/${encodeURIComponent(runId)}/preopen`),
+  reviewGap: (runId: string, branch = 'baseline') => request<ReviewGapView>(`/api/runs/${encodeURIComponent(runId)}/review-gap?branch=${encodeURIComponent(branch)}`),
+  beliefCurve: (runId: string, branch = 'baseline') => request<{ runId: string; date: string; frozenAt: string; snapshots: Array<{ tick: number; at: string; sessionSoFar: { realized: number; remaining: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number }; close: { pUp: number; pDown: number; pFlat: number; quantiles: { p10: number; p50: number; p90: number }; samples: number[]; flatBand: number; iterations: number } }; provenance: 'model-internal-trajectory' }> }>(`/api/runs/${encodeURIComponent(runId)}/belief-curve?branch=${encodeURIComponent(branch)}`),
+  impact: (date?: string) => request<{ date: string; coefficient: number; estimate: { lambda: number; intercept: number; r2: number; bars: number; volumePriceCorr: number; method: string } | null; default: number }>(`/api/impact${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  flowSeries: (runId: string, branch = 'baseline') => request<FlowSeriesPoint[]>(`/api/runs/${encodeURIComponent(runId)}/flow-series?branch=${encodeURIComponent(branch)}`),
+  factorLanes: (runId: string, branch = 'baseline') => request<FactorLaneView>(`/api/runs/${encodeURIComponent(runId)}/factor-lanes?branch=${encodeURIComponent(branch)}`),
+  eventsUrl: (runId: string, branch = 'baseline') => apiUrl(`/api/runs/${encodeURIComponent(runId)}/events?branch=${encodeURIComponent(branch)}`),
 }
 
 /** Resume a failed/running run from its latest checkpoint (host rebuilds the record). */

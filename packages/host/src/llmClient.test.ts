@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { InformationPacket } from '@aby/contracts'
-import { DshLlmClient, DshDirectionProbe, parseDecisionJson } from './llmClient.ts'
+import { DshLlmClient, DshDirectionProbe, parseAnalysisJson, parseDecisionJson } from './llmClient.ts'
 
 function packet(): InformationPacket {
   return {
@@ -49,6 +49,13 @@ describe('DSH LLM client', () => {
   it('rejects malformed decisions', () => {
     expect(() => parseDecisionJson('not json')).toThrow(/llm_invalid_json/)
     expect(() => parseDecisionJson('{"action":"hold","qty":1.5,"reason":"x","confidence":0.5}')).toThrow(/qty/)
+  })
+
+  it('parses explanatory analysis and rejects trade fields', () => {
+    const analysis = parseAnalysisJson('{"narrative":"叙事","anomalies":["放量"],"scenarioTags":["轮动"],"confidence":0.6}')
+    expect(analysis.narrative).toBe('叙事')
+    expect(analysis.anomalies).toEqual(['放量'])
+    expect(() => parseAnalysisJson('{"narrative":"x","anomalies":[],"scenarioTags":[],"confidence":0.5,"action":"buy"}')).toThrow(/未知字段/)
   })
 
   it('streams through the DSH service and returns text deltas', async () => {

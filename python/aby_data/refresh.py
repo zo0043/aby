@@ -10,10 +10,11 @@ the adapters' pure functions and the writer is source-agnostic.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any, Callable
 
 from . import pcf_history
-from .adapters import akshare_moneyflow, akshare_news, akshare_social, baostock, holdings, pcf
+from .adapters import akshare_moneyflow, akshare_news, akshare_social, baostock, holdings, pcf, style_indices
 from .adapters.base import RawBatch, now_shanghai
 from .errors import AbyError, DataMissing
 from .snapshot import SnapshotData, write_snapshot
@@ -217,6 +218,17 @@ def run_refresh(
     )
     social = [digest] if digest else []
 
+    style_start = (date.fromisoformat(baseline) - timedelta(days=90)).isoformat()
+    style_batch = guard(
+        "style_lanes",
+        lambda: style_indices.fetch_style_lanes(style_start, baseline),
+        None,
+        required=False,
+    )
+    if style_batch is not None:
+        batches.append(style_batch)
+    style_lanes = style_batch.records if style_batch is not None else []
+
     flow_batch = guard("moneyflow", lambda: akshare_moneyflow.fetch_fundflow(symbol, baseline), None, required=False)
     margin_batch = guard("moneyflow", lambda: akshare_moneyflow.fetch_margin(baseline), None, required=False)
     lhb_batch = guard("moneyflow", lambda: akshare_moneyflow.fetch_dragon_tiger(baseline), None, required=False)
@@ -378,6 +390,7 @@ def run_refresh(
         social=social,
         fundflow=fundflow,
         holdings=holdings_rows,
+        style_lanes=style_lanes,
         pcf=chosen_pcf,
         nav=nav,
         sealed_bars=sealed_bars,

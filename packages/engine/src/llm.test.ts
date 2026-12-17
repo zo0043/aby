@@ -6,6 +6,7 @@ import {
   LlmInvalidOutputError,
   validateLlmResponse,
   type LlmCacheStore,
+  type LlmCachedResponse,
 } from './llm.ts'
 import { sha256Hex } from '@aby/contracts'
 
@@ -79,7 +80,7 @@ function packet(overrides: Partial<InformationPacket> = {}): InformationPacket {
 }
 
 function memoryCache(): LlmCacheStore {
-  const store = new Map<string, LlmDecisionResponse>()
+  const store = new Map<string, LlmCachedResponse>()
   return {
     get: (key) => store.get(key),
     set: (key, value) => void store.set(key, value),

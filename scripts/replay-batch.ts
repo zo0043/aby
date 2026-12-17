@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { createMarketSnapshot, loadSnapshot } from '../packages/data/src/index.ts'
+import { createMarketSnapshot, eligibleSealedOutcome, verifiedFiveDayOutcomeReturns, loadSnapshot, replayInputs } from '../packages/data/src/index.ts'
 import { runEnsemble } from '../packages/engine/src/index.ts'
-import { fiveDayTruthWindows, runReplayBatch } from '../packages/engine/src/replayBatch.ts'
+import { runReplayBatch } from '../packages/engine/src/replayBatch.ts'
 import type { Scenario } from '../packages/contracts/src/index.ts'
 
 const root = 'data/snapshots'
@@ -11,20 +11,18 @@ const dates = readdirSync(root, { withFileTypes: true })
   .sort()
 if (dates.length === 0) throw new Error('no snapshots')
 
-const truthByDate = new Map<string, number | null>()
-for (const date of dates) {
-  const bundle = loadSnapshot(`${root}/${date}`)
-  const sealed = bundle.sealedBars ?? []
-  const priorClose = bundle.baselineBars.at(-1)?.close ?? sealed[0]?.open ?? 0
-  truthByDate.set(date, sealed.length > 0 && priorClose > 0 ? sealed[sealed.length - 1]!.close / priorClose - 1 : null)
-}
-const fiveDayByDate = fiveDayTruthWindows(dates.map((date) => truthByDate.get(date) ?? null))
-
 const started = Date.now()
-const result = await runReplayBatch(dates.map((date, index) => ({
+const bundles = new Map(dates.map(date => [date, loadSnapshot(`${root}/${date}`)]))
+const inputs = replayInputs(root, dates, bundles)
+const outcomes = new Map(dates.flatMap(date => {
+  const outcome = eligibleSealedOutcome(bundles.get(date)!)
+  return outcome?.date === date ? [[date, outcome] as const] : []
+}))
+const fiveDayByDate = verifiedFiveDayOutcomeReturns([...outcomes.values()], inputs.calendarFor)
+const result = await runReplayBatch(dates.map(date => ({
   date,
   run: async () => {
-    const bundle = loadSnapshot(`${root}/${date}`)
+    const bundle = bundles.get(date)!
     const scenario: Scenario = {
       scenarioId: `batch-${date}`,
       tradingDay: date,
@@ -39,9 +37,10 @@ const result = await runReplayBatch(dates.map((date, index) => ({
       runId: `batch-${date}`,
       scenario,
       snapshot: createMarketSnapshot(bundle),
-      sealedBars: bundle.sealedBars,
+      sealedBars: outcomes.get(date)?.bars,
       seedCount: 3,
-      fiveDayReturn: fiveDayByDate[index],
+      fiveDayReturn: fiveDayByDate.get(date),
+      ...inputs.historyFor(bundle),
     })
   },
 })))

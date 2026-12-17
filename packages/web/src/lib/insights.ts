@@ -228,12 +228,15 @@ export function buildCloseSummary(input: CloseSummaryInput): SummaryItem[] {
       id: 'scenario',
       title: '明日三种情景（客户端推导）',
       lines: [
-        `上行 > +${band}：${formatProb(pUp)}（P50 ${formatPct(quantiles.p50)} / P90 ${formatPct(quantiles.p90)}）`,
-        `震荡 ±${band}：${formatProb(pFlat)}（P50 ${formatPct(quantiles.p50)}）`,
-        `下行 < −${band}：${formatProb(pDown)}（P10 ${formatPct(quantiles.p10)}）`,
+        `上行 > +${band}：${formatProb(pUp)}`,
+        `震荡 ±${band}：${formatProb(pFlat)}`,
+        `下行 < −${band}：${formatProb(pDown)}`,
+        `方向概率来自 ${forecast.seeds.length} 个模拟种子的日终方向投票（拉普拉斯平滑）。`,
         sampled
-          ? `分位数为 ${iterations} 条「当日盘面重采样」路径的分布，P10–P90 宽 ${(intervalWidth * 100).toFixed(2)}%；只回答这种盘面再来一遍会落在哪，不含未来漂移假设。`
-          : `未重采样：仅 ${iterations} 次运行结果，分位数退化为同一点，不构成区间。`,
+          ? `当日盘面重采样（${iterations} 条路径）：P10 ${formatPct(quantiles.p10)} / P50 ${formatPct(quantiles.p50)} / P90 ${formatPct(quantiles.p90)}；P10–P90 宽 ${(intervalWidth * 100).toFixed(2)}%。不是次日区间。`
+          : iterations === 1
+            ? `未重采样：单次模拟点估计 ${formatPct(quantiles.p50)}，不构成区间。`
+            : `未重采样：${iterations} 次模拟结果，仅为经验样本，不构成预测区间。`,
       ],
       links: [
         { label: '上行→买入决策', filter: { kind: 'action', value: 'buy', label: '买入决策' } },

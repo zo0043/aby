@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-core'
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const config = JSON.parse(readFileSync('.scratch/panel-tickets.json', 'utf8'))
@@ -34,25 +34,33 @@ report.faviconStatus = favicon.status
 const unauthorized = await fetch(`${origin}/api/runs`)
 report.unauthorizedStatus = unauthorized.status
 
-const browser = await chromium.launch({ channel: 'chrome', headless: true })
+// channel 'chrome' needs /opt/google/chrome; the playwright-managed chromium build
+// (chromium-1248, verified executable) is the same Chrome-for-Testing engine.
+const channel = existsSync('/opt/google/chrome/chrome') ? 'chrome' : undefined
+const browser = await (channel ? chromium.launch({ channel, headless: true }) : chromium.launch({ headless: true }))
 const context = await browser.newContext({ viewport: { width: 360, height: 800 }, deviceScaleFactor: 1 })
-await context.addInitScript((value) => sessionStorage.setItem('aby-sandbox-token', value), token)
+await context.addInitScript(({ value, panelOrigin }) => {
+  // Playwright also injects into the popup's initial about:blank document.
+  // Only the panel origin may receive the session token or access its storage.
+  if (location.origin === panelOrigin) sessionStorage.setItem('aby-sandbox-token', value)
+}, { value: token, panelOrigin: origin })
+// Cover both the sidebar and the desktop popup, which is opened by the app.
+context.on('page', (page) => {
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return
+    const url = message.location().url ?? ''
+    // GET /api/batch is a cache probe: 404 means "no batch replay yet" and the app deliberately ignores it.
+    if (/\/api\/batch$/.test(url) && /Failed to load resource/i.test(message.text())) {
+      expectedConsoleErrors.push(`${message.text()} ${url}`)
+      return
+    }
+    consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+  page.on('requestfailed', (request) => failedRequests.push(`${request.method()} ${request.url()} ${request.failure()?.errorText ?? ''}`))
+  page.on('response', recordHttpError)
+})
 const page = await context.newPage()
-page.on('console', (message) => {
-  if (message.type() !== 'error') return
-  const url = message.location().url ?? ''
-  // GET /api/batch is a cache probe: 404 means "no batch replay yet" and the app deliberately ignores it.
-  if (/\/api\/batch$/.test(url) && /Failed to load resource/i.test(message.text())) {
-    expectedConsoleErrors.push(`${message.text()} ${url}`)
-    return
-  }
-  consoleErrors.push(message.text())
-})
-page.on('pageerror', (error) => pageErrors.push(error.message))
-page.on('requestfailed', (request) => failedRequests.push(`${request.method()} ${request.url()} ${request.failure()?.errorText ?? ''}`))
-page.on('response', (response) => {
-  recordHttpError(response)
-})
 
 await page.goto(origin)
 await page.getByRole('heading', { name: '今天还没跑' }).waitFor()

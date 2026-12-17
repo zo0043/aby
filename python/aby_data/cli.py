@@ -16,8 +16,10 @@ from typing import Any
 from . import __version__
 from .errors import AbyError, SchemaInvalid, UnsupportedFormat, UsageError
 from .fixture import DEFAULT_BASELINE, DEFAULT_REPLAY, DEFAULT_SEED, generate_fixture
+from .history import MAX_CHUNK_DAYS, import_history
 from .pcf_history import import_snapshot_pcf, list_pcf_history
 from .refresh import run_refresh
+from .seal import seal_snapshot
 from .snapshot import load_manifest, validate_snapshot
 from .timeutil import normalize_date
 
@@ -74,6 +76,12 @@ def build_parser() -> JsonArgumentParser:
         help="directory of accumulated historical PCFs (read T-1, record today's)",
     )
 
+    daily = sub.add_parser("history", help="fetch an isolated 510300 unadjusted daily history bundle")
+    daily.add_argument("--start", required=True, help="inclusive first calendar date, YYYY-MM-DD")
+    daily.add_argument("--end", required=True, help="inclusive last calendar date, YYYY-MM-DD")
+    daily.add_argument("--out", required=True, help="isolated history bundle directory (never overwritten)")
+    daily.add_argument("--chunk-days", type=int, default=MAX_CHUNK_DAYS, help="max calendar days per request (1–366)")
+
     history = sub.add_parser("pcf-history", help="manage the append-only PCF store")
     history_sub = history.add_subparsers(dest="history_command", required=True)
     history_import = history_sub.add_parser("import", help="import baseline/pcf.json from a snapshot")
@@ -85,6 +93,12 @@ def build_parser() -> JsonArgumentParser:
 
     validate = sub.add_parser("validate", help="verify checksums, schema, counts and coverage")
     validate.add_argument("snapshot_dir")
+
+    seal = sub.add_parser("seal", help="write the replay day's real outcome bars into an existing snapshot")
+    seal.add_argument("snapshot_dir")
+    seal.add_argument("--symbol", default="510300")
+    seal.add_argument("--bars", type=int, default=48)
+    seal.add_argument("--force", action="store_true", help="re-seal even if scoringAllowed is already true")
 
     manifest = sub.add_parser("manifest", help="print the manifest after verification")
     manifest.add_argument("snapshot_dir")
@@ -147,6 +161,12 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         )
         return {"ok": True, "command": "refresh", "out": path, "partial": bool(args.partial), **_summary(manifest)}
 
+    if args.command == "history":
+        out, manifest, reused = import_history(
+            _date(args.start, "start"), _date(args.end, "end"), args.out, chunk_days=args.chunk_days,
+        )
+        return {"ok": True, "command": "history", "out": str(out), "reused": reused, **manifest}
+
     if args.command == "pcf-history":
         if args.history_command == "import":
             return import_snapshot_pcf(args.root, args.snapshot_dir, etf_symbol=args.symbol)
@@ -154,6 +174,9 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             entries = list_pcf_history(args.root, etf_symbol=args.symbol)
             return {"ok": True, "command": "pcf-history", "count": len(entries), "entries": entries}
         raise UsageError(f"unknown pcf-history command: {args.history_command}")
+
+    if args.command == "seal":
+        return {"ok": True, "command": "seal", **seal_snapshot(args.snapshot_dir, symbol=args.symbol, force=args.force, expected_bars=args.bars)}
 
     if args.command == "validate":
         result = validate_snapshot(args.snapshot_dir)

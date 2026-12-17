@@ -164,7 +164,16 @@ def merge_fundflow(
 def fetch_fundflow(symbol: str, trade_date: str) -> RawBatch:
     ak = require("akshare", "pip install akshare")
     try:
-        table = ak.stock_individual_fund_flow(stock=symbol, market="sh")
+        # akshare >= 1.20.45 renamed stock_individual_fund_flow(stock=...) to
+        # stock_fund_flow_individual_hist_em(symbol=...); the new endpoint also
+        # returns ~120 trading days of history instead of a short tail, which the
+        # caller filters by trade_date. Column names (主力净流入-净额 etc.) are
+        # unchanged, so clean_fundflow_row's mapping keeps working.
+        try:
+            table = ak.stock_fund_flow_individual_hist_em(symbol=symbol, market="sh")
+        except AttributeError:
+            # akshare < 1.20.45 fallback
+            table = ak.stock_individual_fund_flow(stock=symbol, market="sh")
     except Exception as exc:  # pragma: no cover - network path
         raise wrap_source_error(exc, source=FLOW_SOURCE, endpoint=FLOW_ENDPOINT) from exc
     return RawBatch(

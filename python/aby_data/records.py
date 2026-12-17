@@ -350,6 +350,33 @@ def make_fund_flow(
     return record
 
 
+def make_style_lane(
+    *,
+    lane_id: str,
+    trade_date: str,
+    index_code: str,
+    index_name: str,
+    close: float | None,
+    return_pct: float | None,
+    available_at: str,
+    source_mark: str = "real",
+    extras: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "laneId": lane_id,
+        "tradeDate": normalize_date(trade_date),
+        "indexCode": index_code,
+        "indexName": index_name,
+        "close": round_to(close, 4),
+        "returnPct": round_to(return_pct, 8),
+        "availableAt": isoformat_sh(parse_instant(available_at)),
+        "sourceMark": enum_mark(source_mark),
+    }
+    if extras:
+        record.update(extras)
+    return record
+
+
 def make_holding_proxy(
     *,
     as_of: str,
